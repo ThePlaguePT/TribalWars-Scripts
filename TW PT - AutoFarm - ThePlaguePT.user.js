@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW PT - AutoFarm - ThePlaguePT
 // @namespace    theplaguept.tw.autofarm
-// @version      1.5.0
+// @version      1.5.1
 // @description  AutoFarm por rondas pelo Assistente de Saque ou pela Praça de Reuniões.
 // @author       ThePlaguePT
 // @icon         https://i.imgur.com/JXzrSKy.jpeg
@@ -27,7 +27,7 @@
     const APP = Object.freeze({
         name: 'TW PT - AutoFarm - ThePlaguePT',
         shortName: 'TW PT - AutoFarm',
-        version: '1.5.0',
+        version: '1.5.1',
         id: 'twPtAutoFarm',
         buttonId: 'auto-farm-a-toggle',
         toolbarId: 'tp-theplaguept-script-bar',
@@ -738,10 +738,6 @@
                 <strong>${escapeHtml(APP.name)} v${APP.version}</strong>
                 <span data-role="state"></span>
             `;
-
-            const anchor = document.querySelector('#content_value') || document.querySelector('#contentContainer');
-            if (anchor?.parentNode) anchor.parentNode.insertBefore(panel, anchor);
-            else document.body.prepend(panel);
         }
         state.panel = panel;
     }
@@ -871,15 +867,12 @@
                 if (isEnabled()) disable();
                 else enable(false);
             });
-
-            if (state.panel?.parentNode) {
-                state.panel.insertAdjacentElement('afterend', panel);
-            } else {
-                const anchor = document.querySelector('#content_value') || document.querySelector('#contentContainer');
-                if (anchor?.parentNode) anchor.parentNode.insertBefore(panel, anchor);
-                else document.body.prepend(panel);
-            }
         }
+
+        // O content_value pode ser uma célula: os painéis ficam dentro dela, acima do jogo.
+        const content = document.getElementById('content_value') ||
+            document.getElementById('contentContainer') || document.body;
+        content.prepend(state.panel, panel);
 
         state.settingsPanel = panel;
         renderSettingsUi();
