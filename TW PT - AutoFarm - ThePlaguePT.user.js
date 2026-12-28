@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW PT - AutoFarm - ThePlaguePT
 // @namespace    theplaguept.tw.autofarm
-// @version      1.5.2
+// @version      1.5.3
 // @description  AutoFarm por rondas pelo Assistente de Saque ou pela Praça de Reuniões.
 // @author       ThePlaguePT
 // @icon         https://i.imgur.com/JXzrSKy.jpeg
@@ -27,7 +27,7 @@
     const APP = Object.freeze({
         name: 'TW PT - AutoFarm - ThePlaguePT',
         shortName: 'TW PT - AutoFarm',
-        version: '1.5.2',
+        version: '1.5.3',
         id: 'twPtAutoFarm',
         buttonId: 'auto-farm-a-toggle',
         toolbarId: 'tp-theplaguept-script-bar',
@@ -96,7 +96,7 @@
         reportTargets: `twPtAutoFarm.v1.${world}.reportTargets`,
     });
     const DEFAULT_SETTINGS = Object.freeze({
-        schema: 13,
+        schema: 14,
         general: {
             attackIntervalMs: 650,
             roundPauseSeconds: 60,
@@ -113,6 +113,7 @@
         spy: {
             enabled: false,
             scoutsPerVillage: 1,
+            lightPerVillage: 0,
             radius: 50,
             maxAttacks: 25,
             intervalMs: 650,
@@ -715,17 +716,15 @@
             #${APP.settingsId} .af-spy-name{font-weight:bold;font-size:12px;flex:1}
             #${APP.settingsId} .af-spy-status{margin-right:8px;color:#80643b;font-size:9px;white-space:nowrap}
             #${APP.settingsId} .af-spy-body{padding:7px 8px}
-            #${APP.settingsId} .af-spy-grid{display:grid;grid-template-columns:repeat(4,minmax(130px,1fr));gap:6px}
+            #${APP.settingsId} .af-spy-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:6px}
             #${APP.settingsId} .af-spy-field{min-height:42px;padding:4px 6px;border:1px solid #d1b475;border-radius:3px;background:#fff4d6;display:grid;grid-template-columns:minmax(80px,1fr) 64px;align-items:center;gap:6px}
             #${APP.settingsId} .af-spy-field>span{color:#75532b;font-weight:bold;font-size:9px;text-transform:uppercase;line-height:13px}
             #${APP.settingsId} .af-spy-field input{width:64px}
             #${APP.settingsId} .af-spy-help{display:block;margin-top:6px;color:#87683d;font-size:9px;line-height:13px}
             #${APP.settingsId} .af-spy-off .af-spy-body{pointer-events:none}
-            @media(max-width:1100px){#${APP.settingsId} .af-spy-grid{grid-template-columns:repeat(2,minmax(150px,1fr))}}
             @media(max-width:800px){#${APP.settingsId} .af-general-grid{grid-template-columns:minmax(0,1fr);max-width:none}}
             @media(max-width:800px){#${APP.settingsId} .af-group-grid{grid-template-columns:1fr}}
             @media(max-width:950px){#${APP.settingsId} .af-model-grid{grid-template-columns:1fr}#${APP.settingsId} .af-settings-title{font-size:17px}}
-            @media(max-width:620px){#${APP.settingsId} .af-spy-grid{grid-template-columns:1fr}}
         `;
         (document.head || document.documentElement).appendChild(style);
     }
@@ -836,6 +835,10 @@
                                         <input type="number" min="1" max="100" step="1" data-setting="spy.scoutsPerVillage">
                                     </label>
                                     <label class="af-spy-field">
+                                        <span>Cavalaria ligeira/alvo</span>
+                                        <input type="number" min="0" max="1000000" step="1" data-setting="spy.lightPerVillage" title="0 envia apenas batedores">
+                                    </label>
+                                    <label class="af-spy-field">
                                         <span>Raio máximo</span>
                                         <input type="number" min="1" max="200" step="1" data-setting="spy.radius">
                                     </label>
@@ -848,7 +851,7 @@
                                         <input type="number" min="223" max="60000" step="1" data-setting="spy.intervalMs" title="Mínimo técnico: 223 ms. Recomendado: 250 ms ou mais. Variação automática de ±10%.">
                                     </label>
                                 </div>
-                                <small class="af-spy-help">Usa ataques diretos com batedores. O máximo limita as espionagens simultaneamente em curso; cada vaga regressa quando o comando volta. Lê o mapa, aceita apenas aldeias com proprietário 0 (bárbaras), ordena pelas mais próximas e ignora alvos já espiados por este módulo.</small>
+                                <small class="af-spy-help">Envia batedores e, se configurada, cavalaria ligeira no mesmo ataque. O máximo limita as espionagens em curso. Seleciona aldeias bárbaras por distância e ignora as que este modelo já espiou.</small>
                             </div>
                         </article>
                     </div>
@@ -2394,7 +2397,7 @@
         runSpyPhase(generation).then(result => {
             if (generation !== state.farmGeneration) return;
             state.spyRunning = false;
-            setSpyStatus(result?.noTroops ? 'Sem batedores' : 'Pronto');
+            setSpyStatus(result?.noTroops ? 'Tropas insuficientes' : 'Pronto');
             if (automationCanRun() && state.ownsWorker) {
                 completeCurrentVillage(ensureRunState());
             }
@@ -2475,17 +2478,17 @@
             const run = ensureRunState();
             if (getActiveAttackCount('spy') >= currentConfig.maxAttacks) break;
             const target = candidates[index];
+            const units = { spy: currentConfig.scoutsPerVillage, light: currentConfig.lightPerVillage };
             setSpyStatus(`${index + 1}/${candidates.length} · ${target.x}|${target.y}`);
 
             try {
-                await sendDirectSpyAttack(target, currentConfig.scoutsPerVillage, sourceId);
+                await sendDirectSpyAttack(target, units, sourceId);
             } catch (error) {
                 const message = getAutomationErrorMessage(error);
                 run.round.spy.attempted[String(target.id)] = message.slice(0, 40) || 'erro';
                 writeRunState(run);
-                if (errorMeansNoScouts(message)) {
+                if (isNoTroopsMessage(message) || errorMeansNoScouts(message)) {
                     noTroops = true;
-                    setSpyStatus('Sem batedores');
                     break;
                 }
                 if (errorMeansPlayerVillage(message)) continue;
@@ -2500,7 +2503,7 @@
                 targetKey: `village:${target.id}`,
                 targetCoord: `${target.x}|${target.y}`,
                 distance: target.distance,
-                minutesPerField: UNIT_MINUTES_PER_FIELD.spy,
+                minutesPerField: getFarmUnitsTravelSpeed(units),
                 unitSpeed,
             });
             writeRunState(run);
@@ -2509,7 +2512,8 @@
             sentNow += 1;
             console.info(
                 `[${APP.shortName}] Espionagem BB enviada para ${target.x}|${target.y} ` +
-                `(${target.distance.toFixed(1)} campos), com ${currentConfig.scoutsPerVillage} batedor(es).`
+                `(${target.distance.toFixed(1)} campos), com ${units.spy} batedor(es)` +
+                (units.light > 0 ? ` e ${units.light} de cavalaria ligeira.` : '.')
             );
 
             if (index < candidates.length - 1) {
@@ -2521,7 +2525,7 @@
             sent: ensureRunState().round.spy.sent,
             sentNow,
             noTroops,
-            reason: noTroops ? 'sem batedores' : 'concluído',
+            reason: noTroops ? 'tropas insuficientes' : 'concluído',
         };
     }
 
@@ -2547,7 +2551,7 @@
         return villages;
     }
 
-    async function sendDirectSpyAttack(target, scouts, sourceId) {
+    async function sendDirectSpyAttack(target, units, sourceId) {
         const initialUrl = buildDirectAttackUrl(target.id, sourceId);
         const initialPage = await requestGamePage(initialUrl, { method: 'GET' }, APP.requestTimeoutMs);
         const initialDocument = new DOMParser().parseFromString(initialPage.text, 'text/html');
@@ -2557,7 +2561,7 @@
         }
 
         const commandData = serializeGameForm(commandForm);
-        commandData.set('spy', String(scouts));
+        applySpyTroops(commandData, units);
         applyDirectAttackTarget(commandForm, commandData, target);
         addGameSubmitControl(commandForm, commandData, ['attack']);
         const confirmationPage = await submitGameForm(
@@ -2578,7 +2582,7 @@
         }
 
         const confirmationData = serializeGameForm(confirmationForm);
-        confirmationData.set('spy', String(scouts));
+        applySpyTroops(confirmationData, units);
         applyDirectAttackTarget(confirmationForm, confirmationData, target);
         addGameSubmitControl(confirmationForm, confirmationData, ['submit', 'send', 'attack']);
         await reserveCommandSendSlot();
@@ -2593,6 +2597,12 @@
         if (finalError || finalDocument.querySelector('#command-confirm-form')) {
             throw new Error(finalError || 'A espionagem não foi confirmada pelo jogo.');
         }
+    }
+
+    function applySpyTroops(data, units) {
+        data.set('spy', String(units.spy));
+        if (units.light > 0) data.set('light', String(units.light));
+        else data.delete('light');
     }
 
     function applyDirectAttackTarget(form, data, target) {
@@ -5194,7 +5204,7 @@
         });
 
         return {
-            schema: 13,
+            schema: 14,
             general: {
                 attackIntervalMs: integerValue(
                     generalSource.attackIntervalMs,
@@ -5223,6 +5233,12 @@
                     DEFAULT_SETTINGS.spy.scoutsPerVillage,
                     1,
                     100
+                ),
+                lightPerVillage: integerValue(
+                    spySource.lightPerVillage,
+                    DEFAULT_SETTINGS.spy.lightPerVillage,
+                    0,
+                    1000000
                 ),
                 radius: integerValue(spySource.radius, DEFAULT_SETTINGS.spy.radius, 1, 200),
                 maxAttacks: integerValue(
