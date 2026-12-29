@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW PT - AutoFarm - ThePlaguePT
 // @namespace    theplaguept.tw.autofarm
-// @version      1.6.2
+// @version      1.6.3
 // @description  AutoFarm pelo Assistente de Saque ou pela Praça de Reuniões, cruzando mapa e relatórios.
 // @author       ThePlaguePT
 // @icon         https://i.imgur.com/JXzrSKy.jpeg
@@ -27,7 +27,7 @@
     const APP = Object.freeze({
         name: 'TW PT - AutoFarm - ThePlaguePT',
         shortName: 'TW PT - AutoFarm',
-        version: '1.6.2',
+        version: '1.6.3',
         id: 'twPtAutoFarm',
         buttonId: 'auto-farm-a-toggle',
         toolbarId: 'tp-theplaguept-script-bar',
@@ -85,6 +85,12 @@
         rally: 'place',
         assistant: 'am_farm',
     });
+    const REPORT_MARKERS = [
+        '[data-report-color]', '.report_dot', '[class*="report_dot"]',
+        '[class*="report-icon"]', '[class*="report_icon"]', 'img[src*="/dots/"]',
+        'img[src*="dot_"]', 'img[src*="dot-"]', 'img[src*="/report/"]', 'img[src*="/reports/"]',
+        '[style*="/dots/"]',
+    ].join(',');
 
     const world = getWorld();
     const tabId = makeId();
@@ -1019,7 +1025,7 @@
                         `).join('')}
                     </div>
                     <small class="af-report-help">As cores selecionadas permitem o envio.</small>
-                    <small class="af-report-help" data-direct-only>Um relatório só de batedores pode ser usado com Saque parcial.</small>
+                    <small class="af-report-help">Relatórios azuis ou verm./azul sem saque seguem o filtro de cor.</small>
                 </div>
             </article>
         `;
@@ -3194,13 +3200,23 @@
         if (!farmModelIsConfigured(config) || !target.color || !config.reports[target.color]) return false;
         if (config.distance.enabled && distance > config.distance.max) return false;
         if (config.wall.enabled && (!Number.isFinite(target.wall) || target.wall > config.wall.max)) return false;
-        if (target.lootType === 'full') return config.loot.full;
-        if (target.lootType === 'partial' || target.lootType === 'scouting') return config.loot.partial;
-        return config.loot.full && config.loot.partial;
+        return matchesFarmLoot(config.loot, target);
+    }
+
+    function matchesFarmLoot(loot, target, assistant = false) {
+        if (target.lootType === 'full') return loot.full;
+        if (target.lootType === 'partial') return loot.partial;
+        // A espionagem sem saque não tem uma capacidade de saque a comparar.
+        if (isScoutingReportColor(target.color)) return true;
+        if (target.lootType === 'scouting') return loot.partial;
+        return assistant ? loot.full || loot.partial : loot.full && loot.partial;
     }
 
     function describeRallyFarmStop(data, { rejected, sent }) {
         const parts = [`${data.targets.length} bárbaras com relatório`, `${sent} envios`];
+        if (Object.values(state.settings.models).some(model => model.enabled && model.reports.blue)) {
+            parts.push(`${data.targets.filter(target => target.color === 'blue').length} com relatório azul`);
+        }
         if (rejected.filters) parts.push(`${rejected.filters} excluídas pelos filtros`);
         if (rejected.limits) parts.push(`${rejected.limits} no limite de ataques`);
         if (rejected.unknownCommands) parts.push(`${rejected.unknownCommands} sem contagem de ataques verificável`);
@@ -3239,8 +3255,7 @@
             Boolean(target.color && config.reports[target.color]) &&
             (!config.distance.enabled || target.distance <= config.distance.max) &&
             (!config.wall.enabled || (Number.isFinite(target.wall) && target.wall <= config.wall.max)) &&
-            (target.lootType === 'full' ? config.loot.full : target.lootType === 'partial'
-                ? config.loot.partial : config.loot.full || config.loot.partial) &&
+            matchesFarmLoot(config.loot, target, true) &&
             (!config.sameVillage.enabled || target.activeCount < getSameVillageLimit(config)) &&
             modelHasCapacity(model, config, activeCounts);
     }
@@ -3370,7 +3385,7 @@
         const barbarians = new Map(villages.map(village => [
             `${village.x}|${village.y}`, village,
         ]));
-        const cacheKey = `${keys.run}.reportDetails.v2.${playerId}`;
+        const cacheKey = `${keys.run}.reportDetails.v3.${playerId}`;
         const cache = readFarmReportDetailsCache(cacheKey);
         const targets = new Map();
         const unreadableTargets = new Set();
@@ -3411,12 +3426,11 @@
             if (!village || (Number.isInteger(detail.x) && (detail.x !== village.x || detail.y !== village.y))) continue;
             const coord = `${village.x}|${village.y}`;
             if (targets.has(coord) || unreadableTargets.has(coord)) continue;
-            const scouting = detail.lootType === 'scouting';
             targets.set(coord, {
                 ...village,
                 key: `coord:${coord}`,
                 barbarian: true,
-                color: scouting ? (detail.color || mapScoutingReportColor(report.color)) : (report.color || detail.color),
+                color: resolveFarmReportColor(report.color, detail),
                 lootType: detail.lootType || report.lootType,
                 wall: detail.wall,
                 reportId: report.id,
@@ -3454,29 +3468,52 @@
     async function loadRecentAttackReportList(firstUrl) {
         const reports = new Map();
         const visitedPages = new Set();
-        let url = firstUrl;
+        const pending = [firstUrl];
+        let usedFolder = false;
         let limited = false;
-        for (let pageIndex = 0; pageIndex < APP.reportPageLimit && url && automationCanRun(); pageIndex += 1) {
-            const page = await requestBackgroundPage(url.href, APP.requestTimeoutMs);
-            const doc = new DOMParser().parseFromString(page.text, 'text/html');
-            const currentUrl = new URL(page.url, url);
-            const content = doc.querySelector('#content_value');
-            if (!content || currentUrl.origin !== firstUrl.origin || currentUrl.pathname !== firstUrl.pathname ||
-                currentUrl.searchParams.get('screen') !== 'report' || currentUrl.searchParams.has('view') ||
-                (currentUrl.searchParams.get('mode') || 'attack') !== 'attack') {
-                throw new Error('A lista de relatórios de ataques está indisponível.');
+        for (let pageIndex = 0; pageIndex < APP.reportPageLimit && pending.length && automationCanRun(); pageIndex += 1) {
+            const url = pending.shift();
+            const folderKey = reportFolderKey(url);
+            let currentUrl;
+            let content;
+            try {
+                const page = await requestBackgroundPage(url.href, APP.requestTimeoutMs);
+                const doc = new DOMParser().parseFromString(page.text, 'text/html');
+                currentUrl = new URL(page.url, url);
+                content = doc.querySelector('#content_value');
+                const currentMode = currentUrl.searchParams.get('mode') || url.searchParams.get('mode') || 'attack';
+                if (!content || currentUrl.origin !== firstUrl.origin || currentUrl.pathname !== firstUrl.pathname ||
+                    currentUrl.searchParams.get('screen') !== 'report' || currentUrl.searchParams.has('view') ||
+                    ['action', 'ajax', 'ajaxaction'].some(name => currentUrl.searchParams.has(name)) ||
+                    reportFolderKey(currentUrl) !== folderKey || (!folderKey && currentMode !== 'attack') ||
+                    (folderKey && !['all', 'attack', 'folder'].includes(currentMode))) {
+                    throw new Error('A lista de relatórios de ataques está indisponível.');
+                }
+                const error = extractGamePageError(doc);
+                if (error) throw new Error(error);
+                if (pageIndex === 0) {
+                    const folder = findLootAssistantReportFolder(doc, currentUrl);
+                    if (folder) pending.push(folder);
+                }
+            } catch (error) {
+                const message = getAutomationErrorMessage(error);
+                if (!folderKey || state.captchaPaused || !automationCanRun() ||
+                    isCommandRateLimitMessage(message) || /\(429\)/.test(message)) throw error;
+                console.warn(`[${APP.shortName}] A pasta do Assistente de Saque não pôde ser lida.`, error);
+                continue;
             }
-            const error = extractGamePageError(doc);
-            if (error) throw new Error(error);
             const pageKey = reportPageKey(currentUrl);
-            if (visitedPages.has(pageKey)) break;
+            if (visitedPages.has(pageKey)) continue;
             visitedPages.add(pageKey);
+            if (folderKey) usedFolder = true;
 
             for (const link of content.querySelectorAll('a[href*="view="]')) {
                 const detailUrl = getFarmReportUrl(link, currentUrl);
                 const id = detailUrl?.searchParams.get('view');
-                if (!id || !/^\d+$/.test(id) || reports.has(id)) continue;
-                if (reports.size >= APP.reportScanLimit) {
+                if (!id || !/^\d+$/.test(id)) continue;
+                const previous = reports.get(id);
+                if (!folderKey && previous?.color && previous.lootType && previous.targetHint) continue;
+                if (!previous && reports.size >= APP.reportScanLimit) {
                     limited = true;
                     break;
                 }
@@ -3489,22 +3526,53 @@
                 const targetHint = /(?:\bataca\b|\batacou\b|\bespia\b|\bespiou\b|\bexplora\b|\bexplorou\b|\battacks\b|\battacked\b|\bscouts\b|\bscouted\b|\bgreift\b|\battaque\b|→|->)/i.test(between)
                     ? `${Number(coordinates[1][1])}|${Number(coordinates[1][2])}`
                     : null;
+                const color = readFarmReportColor(row);
+                const preferFolderColor = folderKey && isScoutingReportColor(color) &&
+                    ['green', 'yellow'].includes(previous?.color);
                 reports.set(id, {
                     id,
-                    url: detailUrl.href,
-                    targetHint,
-                    color: readFarmReportColor(row),
-                    lootType: readFarmReportLoot(row),
+                    url: previous?.url || detailUrl.href,
+                    targetHint: previous?.targetHint || targetHint,
+                    color: preferFolderColor ? color : previous?.color || color,
+                    lootType: previous?.lootType || readFarmReportLoot(row),
                 });
             }
             if (limited) break;
-            url = findNextAttackReportPage(content, currentUrl, visitedPages);
-            if (url && (reports.size >= APP.reportScanLimit || pageIndex + 1 >= APP.reportPageLimit)) {
+            const next = findNextAttackReportPage(content, currentUrl, visitedPages);
+            if (next) pending.push(next);
+            if (pending.length && (reports.size >= APP.reportScanLimit || pageIndex + 1 >= APP.reportPageLimit)) {
                 limited = true;
                 break;
             }
         }
-        return { reports: Array.from(reports.values()), limited };
+        const entries = Array.from(reports.values());
+        // As duas listas podem conter relatórios das mesmas aldeias em posições diferentes.
+        if (usedFolder) entries.sort((a, b) => {
+            const first = BigInt(a.id);
+            const second = BigInt(b.id);
+            return first < second ? 1 : first > second ? -1 : 0;
+        });
+        return { reports: entries, limited };
+    }
+
+    function findLootAssistantReportFolder(doc, base) {
+        for (const link of doc.querySelectorAll('a[href*="folder="], a[href*="folder_id="]')) {
+            const label = normalizeText(link.textContent || link.getAttribute('title'));
+            if (!/^(?:assistente de (?:saque|farm)|loot assistant|farm assistant)(?:\s*\(\d+\))?$/.test(label)) continue;
+            const url = getFarmReportUrl(link, base);
+            if (!url || !reportFolderKey(url) || url.searchParams.has('view') ||
+                !['all', 'attack', 'folder'].includes(url.searchParams.get('mode') || 'attack')) continue;
+            return url;
+        }
+        return null;
+    }
+
+    function reportFolderKey(url) {
+        for (const name of ['folder_id', 'folder']) {
+            const value = url.searchParams.get(name);
+            if (/^[1-9]\d*$/.test(value || '')) return value;
+        }
+        return '';
     }
 
     function getFarmReportUrl(link, base) {
@@ -3514,7 +3582,7 @@
             const url = new URL(href, base);
             const screen = url.searchParams.get('screen');
             if (url.origin !== base.origin || url.pathname !== base.pathname || (screen && screen !== 'report')) return null;
-            if (!screen && !['view', 'page', 'from', 'offset'].some(name => url.searchParams.has(name))) return null;
+            if (!screen && !['view', 'page', 'from', 'offset', 'folder_id', 'folder'].some(name => url.searchParams.has(name))) return null;
             if (['action', 'ajax', 'ajaxaction'].some(name => url.searchParams.has(name))) return null;
             url.searchParams.set('screen', 'report');
             for (const name of ['village', 't']) {
@@ -3529,15 +3597,24 @@
     }
 
     function reportPageKey(url) {
-        return ['page', 'from', 'offset'].map(name => Number(url.searchParams.get(name) || 0)).join(':');
+        return [reportFolderKey(url), ...['page', 'from', 'offset'].map(name => Number(url.searchParams.get(name) || 0))].join(':');
     }
 
     function findNextAttackReportPage(content, currentUrl, visitedPages) {
         const nextPages = [];
         for (const link of content.querySelectorAll('a[href*="page="], a[href*="from="], a[href*="offset="]')) {
             const url = getFarmReportUrl(link, currentUrl);
-            if (!url || url.searchParams.has('view') ||
-                (url.searchParams.get('mode') || currentUrl.searchParams.get('mode') || 'attack') !== 'attack') continue;
+            if (!url || url.searchParams.has('view')) continue;
+            const folderKey = reportFolderKey(currentUrl);
+            if (folderKey && !url.searchParams.has('folder') && !url.searchParams.has('folder_id')) {
+                const name = currentUrl.searchParams.get('folder_id') === folderKey ? 'folder_id' : 'folder';
+                url.searchParams.set(name, folderKey);
+            }
+            if (reportFolderKey(url) !== folderKey) continue;
+            const mode = currentUrl.searchParams.get('mode') || (folderKey ? '' : 'attack');
+            if (url.searchParams.has('mode') && (mode ? url.searchParams.get('mode') !== mode
+                : !['all', 'attack', 'folder'].includes(url.searchParams.get('mode')))) continue;
+            if (mode) url.searchParams.set('mode', mode);
 
             const parameter = ['page', 'from', 'offset'].find(name => url.searchParams.has(name));
             const rawPosition = url.searchParams.get(parameter);
@@ -3548,7 +3625,6 @@
             nextPages.push({ url, position });
         }
         const next = nextPages.sort((first, second) => first.position - second.position)[0]?.url;
-        next?.searchParams.set('mode', 'attack');
         return next || null;
     }
 
@@ -3574,13 +3650,14 @@
 
         const results = doc.querySelector('#attack_results,#attack_loot,#attack_haul,#attack_spoils');
         const troops = readFarmReportAttackerTroops(attacker, doc.querySelector('#attack_info_att_units'));
-        const color = readFarmReportColor(content);
+        const reportedColor = readFarmReportColor(content);
         return {
             ...coords,
             villageId,
+            reportedColor,
             color: troops.scoutOnly
-                ? (inferFarmReportColor(troops) || mapScoutingReportColor(color))
-                : (color || inferFarmReportColor(troops)),
+                ? (inferFarmReportColor(troops) || mapScoutingReportColor(reportedColor))
+                : (reportedColor || inferFarmReportColor(troops)),
             lootType: troops.scoutOnly ? 'scouting' : (readFarmReportLoot(results) || readFarmReportLoot(content)),
             wall: readFarmReportWall(doc),
         };
@@ -3617,20 +3694,44 @@
     function readFarmReportColor(root) {
         const color = normalizeReportColor(root?.getAttribute('data-report-color'));
         if (color) return color;
-        const colors = new Set();
-        const selectors = [
-            '[data-report-color]', '[class*="report_dot"]', 'img[src*="dots/"]',
-            'img[src*="dot_"]', 'img[src*="dot-"]', 'img[src*="/report/"]', 'img[src*="/reports/"]',
-        ];
-        for (const marker of root?.querySelectorAll(selectors.join(',')) || []) {
-            const value = ['data-report-color', 'src', 'class', 'title', 'alt', 'style']
-                .map(name => marker.getAttribute(name)).filter(Boolean).join(' ');
-            const markerColor = normalizeReportColor(value) || (/\b(?:espionagem|scouting|spying)\b/.test(normalizeText(value)) ? 'blue' : null);
-            if (markerColor) colors.add(markerColor);
+        const markers = Array.from(root?.querySelectorAll(REPORT_MARKERS) || []);
+        const colors = new Set(markers.map(readReportMarkerColor).filter(Boolean));
+        if (colors.size === 1) return colors.values().next().value;
+        if (colors.size === 2 && colors.has('red')) {
+            if (colors.has('blue')) return 'redBlue';
+            if (colors.has('yellow')) return 'redYellow';
         }
-        if (colors.has('redBlue') || (colors.has('red') && colors.has('blue'))) return 'redBlue';
-        if (colors.has('redYellow') || (colors.has('red') && colors.has('yellow'))) return 'redYellow';
-        return colors.size === 1 ? colors.values().next().value : null;
+        const scoutingLabel = /\b(?:espionagem|scouting|spying)\b/;
+        return colors.size === 0 && markers.some(marker => (
+            scoutingLabel.test(normalizeText(marker.getAttribute('title') || marker.getAttribute('alt')))
+        )) ? 'blue' : null;
+    }
+
+    function readExplicitReportColor(element) {
+        return normalizeReportColor(element?.getAttribute('data-report-color')) ||
+            normalizeReportColor(element?.getAttribute('data-color')) ||
+            normalizeReportColor(element?.getAttribute('data-status-color'));
+    }
+
+    function readReportMarkerColor(marker) {
+        return readExplicitReportColor(marker) ||
+            normalizeReportColor(marker.getAttribute('src')) ||
+            normalizeReportColor(marker.getAttribute('style')) ||
+            normalizeReportColor(marker.getAttribute('class')) ||
+            normalizeReportColor(marker.getAttribute('title')) ||
+            normalizeReportColor(marker.getAttribute('alt'));
+    }
+
+    function isScoutingReportColor(color) {
+        return color === 'blue' || color === 'redBlue';
+    }
+
+    function resolveFarmReportColor(listColor, detail) {
+        if (isScoutingReportColor(listColor) || listColor === 'red' || listColor === 'redYellow') return listColor;
+        if (isScoutingReportColor(detail.reportedColor) || detail.reportedColor === 'red') return detail.reportedColor;
+        return detail.lootType === 'scouting'
+            ? detail.color || mapScoutingReportColor(listColor)
+            : listColor || detail.color;
     }
 
     function readFarmReportAttackerTroops(attacker, unitTable) {
@@ -3785,17 +3886,11 @@
     }
 
     function readAssistantReportColor(row) {
-        const direct = normalizeReportColor(row.getAttribute('data-report-color') ||
-            row.getAttribute('data-color') || row.getAttribute('data-status-color'));
+        const direct = readExplicitReportColor(row);
         if (direct) return direct;
-        const markers = row.querySelectorAll([
-            '.report_dot', '[class*="report_dot"]', '[data-report-color]', 'img[src*="/dots/"]',
-            'img[src*="dot_"]', 'img[src*="dot-"]', '[style*="/dots/"]',
-        ].join(','));
+        const markers = row.querySelectorAll(REPORT_MARKERS);
         for (const marker of markers) {
-            const values = ['data-report-color', 'data-color', 'src', 'class', 'title', 'alt', 'style']
-                .map(name => marker.getAttribute(name));
-            const color = normalizeReportColor(values.filter(Boolean).join(' '));
+            const color = readReportMarkerColor(marker);
             if (color) return color;
             const computed = window.getComputedStyle?.(marker);
             const fromImage = normalizeReportColor(computed?.backgroundImage);
@@ -4504,11 +4599,11 @@
     }
 
     function normalizeReportColor(value) {
-        const text = normalizeText(value);
-        const red = /red|vermelh/.test(text);
-        const blue = /blue|azul/.test(text);
-        const yellow = /yellow|amarel/.test(text);
-        const green = /green|verde/.test(text);
+        const text = normalizeText(String(value || '').replace(/([a-z])([A-Z])/g, '$1 $2'));
+        const red = /\b(?:red|vermelh[oa]s?)\b/.test(text);
+        const blue = /\b(?:blue|azul|azuis)\b/.test(text);
+        const yellow = /\b(?:yellow|amarel[oa]s?)\b/.test(text);
+        const green = /\b(?:green|verdes?)\b/.test(text);
         if (red && blue) return 'redBlue';
         if (red && yellow) return 'redYellow';
         if (blue) return 'blue';
