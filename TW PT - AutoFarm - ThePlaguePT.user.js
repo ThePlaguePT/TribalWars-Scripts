@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW PT - AutoFarm - ThePlaguePT
 // @namespace    theplaguept.tw.autofarm
-// @version      1.6.7
+// @version      1.7.0
 // @description  AutoFarm pelo Assistente de Saque ou pela Praça de Reuniões, cruzando mapa e relatórios.
 // @author       ThePlaguePT
 // @icon         https://i.imgur.com/JXzrSKy.jpeg
@@ -27,7 +27,7 @@
     const APP = Object.freeze({
         name: 'TW PT - AutoFarm - ThePlaguePT',
         shortName: 'TW PT - AutoFarm',
-        version: '1.6.7',
+        version: '1.7.0',
         id: 'twPtAutoFarm',
         buttonId: 'auto-farm-a-toggle',
         toolbarId: 'tp-theplaguept-script-bar',
@@ -56,6 +56,7 @@
         reportPageLimit: 20,
         reportScanLimit: 1000,
         reportDetailsCacheLimit: 1500,
+        wallReportWaitMs: 24 * 60 * 60 * 1000,
     });
     const APP_DISPLAY_TITLE = `${APP.name} v${APP.version}`;
     const UNIT_MINUTES_PER_FIELD = Object.freeze({
@@ -108,6 +109,7 @@
         unitSpeed: `twPtAutoFarm.v1.${world}.unitSpeed`,
         captchaPause: `twPtAutoFarm.v1.${world}.captchaPause`,
         reportTargets: `twPtAutoFarm.v1.${world}.reportTargets`,
+        wallJobs: `twPtAutoFarm.v1.${world}.wallJobs`,
     });
     const DEFAULT_SETTINGS = Object.freeze({
         schema: 16,
@@ -131,6 +133,11 @@
             radius: 50,
             maxAttacks: 25,
             intervalMs: 650,
+        },
+        wallBreaker: {
+            enabled: false,
+            profile: 'offensive',
+            siege: 'ram',
         },
     });
     const workerWindowName = `TW_PT_AutoFarm_${world}`;
@@ -404,7 +411,7 @@
             return;
         }
         if (!isFarmPage(run.round.mode)) return;
-        if (run.round.phase === 'farming') {
+        if (['farming', 'breaking_walls'].includes(run.round.phase)) {
             if (!state.farmRunning && !state.farmTimer) scheduleFarmStep(50);
         }
     }
@@ -730,8 +737,8 @@
             #${APP.settingsId} .af-group-field{grid-template-columns:135px minmax(160px,1fr)}
             #${APP.settingsId} .af-group-status{min-height:34px;padding:6px 8px;border:1px dashed #d1b475;border-radius:3px;background:#fff4d6;color:#80643b;font-size:9px;line-height:19px}
             #${APP.settingsId} .af-spy-wrap{margin-top:8px;padding-top:7px;border-top:1px solid #c6a767}
-            #${APP.settingsId} .af-spy-card{border:1px solid #c4a15d;border-radius:4px;background:#faefd0;box-shadow:0 1px 2px #70502024;overflow:hidden;transition:opacity .15s ease}
-            #${APP.settingsId} .af-spy-card.af-spy-off{opacity:.58}
+            #${APP.settingsId} :is(.af-spy-card,.af-wall-breaker-card){border:1px solid #c4a15d;border-radius:4px;background:#faefd0;box-shadow:0 1px 2px #70502024;overflow:hidden;transition:opacity .15s ease}
+            #${APP.settingsId} .af-spy-off,#${APP.settingsId} .af-wall-breaker-off{opacity:.58}
             #${APP.settingsId} .af-spy-head{display:flex;align-items:center;gap:7px;min-height:32px;padding:4px 8px;border-bottom:1px solid #d3b778;background:#f8e8bc}
             #${APP.settingsId} .af-spy-badge{display:inline-flex;align-items:center;justify-content:center;width:24px;height:22px;border:1px solid #594325;border-radius:4px;background:linear-gradient(#55758a,#263d4b);box-shadow:inset 0 1px #ffffff73,0 1px 2px #0005;color:#fff4d2;font-size:14px}
             #${APP.settingsId} .af-spy-badge img{display:block;width:18px;height:18px;object-fit:contain}
@@ -744,6 +751,9 @@
             #${APP.settingsId} .af-spy-field input{width:64px}
             #${APP.settingsId} .af-spy-help{display:block;margin-top:6px;color:#87683d;font-size:9px;line-height:13px}
             #${APP.settingsId} .af-spy-off .af-spy-body{pointer-events:none}
+            #${APP.settingsId} .af-wall-breaker-card .af-spy-head{flex-wrap:wrap}
+            #${APP.settingsId} .af-wall-breaker-card .af-spy-status{white-space:normal}
+            #${APP.settingsId} .af-wall-breaker-card .af-spy-field{grid-template-columns:minmax(0,1fr)}
             @media(max-width:800px){#${APP.settingsId} .af-general-grid{grid-template-columns:minmax(0,1fr);max-width:none}}
             @media(max-width:800px){#${APP.settingsId} .af-group-grid{grid-template-columns:1fr}}
             @media(max-width:950px){#${APP.settingsId} .af-model-grid{grid-template-columns:1fr}#${APP.settingsId} .af-settings-title{font-size:17px}}
@@ -875,6 +885,40 @@
                                     </label>
                                 </div>
                                 <small class="af-spy-help">Envia batedores e, se configurada, cavalaria ligeira no mesmo ataque. O máximo limita as espionagens em curso. Seleciona aldeias bárbaras por distância e ignora as que este modelo já espiou.</small>
+                            </div>
+                        </article>
+                    </div>
+                    <div class="af-spy-wrap">
+                        <article class="af-wall-breaker-card" aria-label="Partir Muralhas">
+                            <header class="af-spy-head">
+                                <span class="af-spy-badge" aria-hidden="true"><img src="/graphic/buildings/wall.png" alt=""></span>
+                                <span class="af-spy-name">Partir Muralhas</span>
+                                <span class="af-spy-status" data-role="wall-breaker-status" aria-live="polite">Inativo</span>
+                                <label class="af-switch">
+                                    <input type="checkbox" data-setting="wallBreaker.enabled" aria-label="Ativar Partir Muralhas">
+                                    <span class="af-switch-track" aria-hidden="true"></span>
+                                    <span>Ativo</span>
+                                </label>
+                            </header>
+                            <div class="af-spy-body">
+                                <div class="af-spy-grid">
+                                    <label class="af-spy-field">
+                                        <span>Perfil de ataque</span>
+                                        <select data-setting="wallBreaker.profile">
+                                            <option value="offensive">Ofensivo com vikings</option>
+                                            <option value="defensive">Defensivo com espadachins e lanceiros</option>
+                                        </select>
+                                    </label>
+                                    <label class="af-spy-field">
+                                        <span>Armas de cerco</span>
+                                        <select data-setting="wallBreaker.siege">
+                                            <option value="ram">Aríetes</option>
+                                            <option value="catapult">Catapultas</option>
+                                            <option value="both">Aríetes e catapultas</option>
+                                        </select>
+                                    </label>
+                                </div>
+                                <small class="af-spy-help">Envia um batedor após um relatório amarelo. Cada ataque de cerco usa 100 de população e pelo menos 5 unidades de cada arma escolhida. O perfil defensivo dá preferência a espadachins.</small>
                             </div>
                         </article>
                     </div>
@@ -1130,6 +1174,15 @@
                 input.disabled = !active && !input.classList.contains('af-spy-enabled');
             });
             if (!state.spyRunning) setSpyStatus(active ? 'Pronto' : 'Inativo');
+        }
+        const wallBreakerCard = state.settingsPanel.querySelector('.af-wall-breaker-card');
+        if (wallBreakerCard) {
+            const active = state.settings.wallBreaker.enabled;
+            wallBreakerCard.classList.toggle('af-wall-breaker-off', !active);
+            wallBreakerCard.querySelectorAll('select').forEach(select => {
+                select.disabled = !active;
+            });
+            renderWallBreakerStatus(readRunState()?.round);
         }
         renderModelCounts();
     }
@@ -2084,6 +2137,7 @@
         const round = readRunState()?.round;
         renderFarmModeStatus(round);
         renderGroupRoundStatus(round);
+        renderWallBreakerStatus(round);
         renderSettingsTimer();
         if (enabled && !captchaPaused && round?.phase === 'waiting' && round.pauseUntil > Date.now()) {
             showRoundCountdown(Math.ceil((round.pauseUntil - Date.now()) / 1000));
@@ -2113,6 +2167,12 @@
         if (!isSameFarmRound(current, run) || current.round.farmStatus === status) return;
         current.round.farmStatus = status;
         writeRunState(current);
+    }
+
+    function renderWallBreakerStatus(round) {
+        const label = state.settingsPanel?.querySelector('[data-role="wall-breaker-status"]');
+        if (!label) return;
+        label.textContent = state.settings?.wallBreaker?.enabled ? round?.wallStatus || 'Pronto' : 'Inativo';
     }
 
     function startFarmLoop() {
@@ -2168,6 +2228,10 @@
         state.farmDueAt = 0;
         if (!automationCanRun() || !state.ownsWorker || state.farmRunning) return;
         const run = ensureRunState();
+        if (run.round.phase === 'breaking_walls') {
+            await runWallBreakerPhase(run);
+            return;
+        }
         if (run.round.phase !== 'farming') {
             resumeRoundWorkflow();
             return;
@@ -2256,7 +2320,10 @@
             if (generation !== state.farmGeneration) return;
             state.farmRunning = false;
             if (automationCanRun() && state.ownsWorker) {
-                if (leaveVillage) completeCurrentVillage();
+                if (leaveVillage) {
+                    if (state.settings.wallBreaker.enabled) finishCurrentVillageFarm();
+                    else completeCurrentVillage();
+                }
                 else if (finishRequested) {
                     if (!assistant || !hasUsableFarmModel() || !navigateToNextAssistantPage()) finishCurrentVillageFarm();
                 }
@@ -2299,6 +2366,7 @@
 
         const activeTraversalPhases = new Set([
             'farming',
+            'breaking_walls',
             'spying',
             'changing_page',
             'changing_village',
@@ -2384,9 +2452,233 @@
     function finishCurrentVillageFarm(runValue) {
         const run = runValue || ensureRunState();
         run.round.farmCompleted = true;
+        if (state.settings?.wallBreaker.enabled) {
+            run.round.phase = 'breaking_walls';
+            writeRunState(run);
+            scheduleFarmStep(50);
+            return;
+        }
+        finishWallBreakerPhase(run);
+    }
+
+    function finishWallBreakerPhase(run) {
         writeRunState(run);
         if (state.settings?.spy?.enabled) startSpyPhase(run);
         else completeCurrentVillage(run);
+    }
+
+    function readWallJobs() {
+        try {
+            const jobs = JSON.parse(localStorage.getItem(keys.wallJobs) || '{}');
+            return jobs && typeof jobs === 'object' && !Array.isArray(jobs) ? jobs : {};
+        } catch (_) {
+            return {};
+        }
+    }
+
+    function saveWallJobs(jobs) {
+        localStorage.setItem(keys.wallJobs, JSON.stringify(jobs));
+    }
+
+    function wallBreakerReservesTarget(target, jobs) {
+        const job = target.id ? jobs[target.id] : Object.values(jobs).find(entry => entry.x === target.x && entry.y === target.y);
+        if (!job) return target.color === 'yellow';
+        if (job.stage !== 'done') return true;
+        return target.color === 'yellow' && isNewerWallReport(target.reportId, job.afterReportId);
+    }
+
+    function isNewerWallReport(reportId, previousId) {
+        return /^\d+$/.test(reportId || '') && /^\d+$/.test(previousId || '') &&
+            BigInt(reportId) > BigInt(previousId);
+    }
+
+    function buildWallSiegeUnits(config, available = null) {
+        const ram = config.siege === 'catapult' ? 0 : 5;
+        const catapult = config.siege === 'ram' ? 0 : 5;
+        const infantry = 100 - 5 * ram - 8 * catapult;
+        if (config.profile === 'offensive') return { axe: infantry, ram, catapult };
+        const sword = Math.min(infantry, available?.sword ?? infantry);
+        return { sword, spear: infantry - sword, ram, catapult };
+    }
+
+    function selectWallAction(target, job, now) {
+        if (!job || job.stage === 'done') {
+            if (target?.color === 'yellow' && (!job || isNewerWallReport(target.reportId, job.afterReportId))) {
+                return { type: 'scout', baseline: target.reportId };
+            }
+            return null;
+        }
+        if (job.stage === 'scouting' || job.stage === 'sieging' || job.stage === 'verifying') {
+            if (now < job.reviewAt) return null;
+            const newer = isNewerWallReport(target?.reportId, job.afterReportId);
+            const fromOrigin = newer && target.sourceId === job.sourceId;
+            if (job.stage === 'sieging') {
+                if (fromOrigin && target.siegeReport) {
+                    if (target.allTroopsLost) return { type: 'done', baseline: target.reportId, message: 'O último cerco perdeu todas as tropas' };
+                    if (target.wallDamage === 0) return { type: 'done', baseline: target.reportId, message: 'Muralha a zero' };
+                    if (Number.isInteger(target.wallDamage)) {
+                        if (target.wallDamage >= job.wall) return { type: 'done', baseline: target.reportId, message: 'Sem progresso no último cerco' };
+                        return { type: 'advance', stage: 'ready', baseline: target.reportId, wall: target.wallDamage };
+                    }
+                }
+                return { type: 'scout', stage: 'verifying', baseline: newer ? target.reportId : job.afterReportId };
+            }
+            if (fromOrigin && target.soloScout) {
+                if (target.color !== 'blue' || !Number.isInteger(target.wall)) {
+                    return { type: 'done', baseline: target.reportId, message: 'O batedor não confirmou o nível da muralha' };
+                }
+                if (target.wall === 0) return { type: 'done', baseline: target.reportId, message: 'Muralha a zero' };
+                if (job.stage === 'verifying' && target.wall >= job.wall) {
+                    return { type: 'done', baseline: target.reportId, message: 'Sem progresso no último cerco' };
+                }
+                return { type: 'advance', stage: 'ready', baseline: target.reportId, wall: target.wall };
+            }
+            if (now - job.reviewAt >= APP.wallReportWaitMs) {
+                return { type: 'done', baseline: job.afterReportId, message: 'Relatório de espionagem indisponível' };
+            }
+            return null;
+        }
+        return { type: 'siege', baseline: job.afterReportId, wall: job.wall };
+    }
+
+    async function runWallBreakerPhase(run) {
+        const config = state.settings.wallBreaker;
+        const generation = state.farmGeneration;
+        const sourceId = getVillageId();
+        const canContinue = () => {
+            const current = state.settings?.wallBreaker;
+            return generation === state.farmGeneration && automationCanRun() && state.ownsWorker &&
+                getVillageId() === sourceId && current?.enabled &&
+                current.profile === config.profile && current.siege === config.siege;
+        };
+        if (!config.enabled) {
+            finishWallBreakerPhase(run);
+            return;
+        }
+        state.farmRunning = true;
+        let nextDelay = 0;
+        try {
+            const origin = getOriginCoordinates();
+            if (!origin) throw new Error('Não foi possível ler a aldeia de origem.');
+            const jobs = readWallJobs();
+            const data = await getRoundMapFarmData(run);
+            if (!canContinue()) return;
+            const candidates = new Map(data.targets.map(target => [String(target.id), { village: target, report: target }]));
+            const mapVillages = new Map(data.villages.map(village => [String(village.id), village]));
+            let removedJobs = false;
+            for (const [id, job] of Object.entries(jobs)) {
+                const village = mapVillages.get(id);
+                if (!village || village.x !== job.x || village.y !== job.y) {
+                    delete jobs[id];
+                    removedJobs = true;
+                } else if (job.stage !== 'done' && !candidates.has(id)) {
+                    candidates.set(id, { village });
+                }
+            }
+            if (removedJobs) saveWallJobs(jobs);
+            const byDistance = Array.from(candidates.values(), item => ({
+                ...item, distance: Math.hypot(item.village.x - origin.x, item.village.y - origin.y),
+            })).sort((a, b) => a.distance - b.distance || a.village.id - b.village.id);
+            let homeUnits = null;
+            let observed = '';
+            const missingTroops = new Set();
+            for (const { village, report, distance } of byDistance) {
+                if (!distance) continue;
+                const id = String(village.id);
+                const job = jobs[id];
+                const action = selectWallAction(report, job, Date.now());
+                if (!action) continue;
+                const coordinates = `${village.x}|${village.y}`;
+                if (action.type === 'advance' || action.type === 'done') {
+                    jobs[id] = {
+                        ...job, stage: action.stage || 'done', wall: action.wall ?? job.wall,
+                        afterReportId: action.baseline,
+                    };
+                    saveWallJobs(jobs);
+                    if (action.type === 'done') {
+                        observed = `${coordinates} · ${action.message}`;
+                        continue;
+                    }
+                    action.type = 'siege';
+                }
+                if (missingTroops.has(action.type)) continue;
+                if (action.type === 'siege' && !homeUnits && config.profile === 'defensive') {
+                    homeUnits = await readWallTroopAvailability(sourceId);
+                    if (!canContinue()) return;
+                }
+                const scouting = action.type === 'scout';
+                const units = scouting ? { spy: 1 } : buildWallSiegeUnits(config, homeUnits);
+                const unitSpeed = await loadWorldUnitSpeed();
+                if (!canContinue()) return;
+                const result = await sendRallyFarmAttack(village, units, sourceId, canContinue,
+                    units.catapult ? { catapultBuilding: 'wall' } : undefined);
+                if (result.uncertain || result.sent) {
+                    const travelMs = distance * getFarmUnitsTravelSpeed(units) * 60000 * unitSpeed;
+                    jobs[id] = {
+                        x: village.x, y: village.y, sourceId, afterReportId: action.baseline,
+                        wall: action.wall ?? job?.wall ?? null,
+                        reviewAt: Date.now() + Math.ceil(travelMs) * (scouting ? 1 : 2) + APP.impactSafetyMs,
+                        stage: scouting ? action.stage || 'scouting' : 'sieging',
+                    };
+                    saveWallJobs(jobs);
+                }
+                if (result.uncertain) {
+                    stopWithWorkerNotice('O jogo não confirmou o envio de Partir Muralhas. Verifica os comandos na Praça de Reuniões.', !result.captcha);
+                    return;
+                }
+                if (!canContinue()) return;
+                if (result.sent) {
+                    addConfirmedTargetCommand(village);
+                    observed = scouting ? `${coordinates} · Batedor enviado` : `${coordinates} · Cerco enviado contra a muralha de nível ${action.wall}`;
+                    nextDelay = randomizedAttackDelay();
+                } else if (result.rateLimited) {
+                    nextDelay = APP.commandRateWindowMs + APP.commandRateSafetyMs;
+                    observed = result.message;
+                } else {
+                    observed = `${coordinates} · ${result.message || 'Envio adiado'}`;
+                    if (result.noTroops) {
+                        missingTroops.add(action.type);
+                        continue;
+                    }
+                }
+                break;
+            }
+            if (!observed) {
+                observed = Object.values(jobs).some(job => job.stage !== 'done')
+                    ? 'A aguardar relatórios ou tropas' : 'Sem aldeias elegíveis';
+            }
+            const current = ensureRunState();
+            current.round.wallStatus = observed;
+            writeRunState(current);
+        } catch (error) {
+            if (canContinue()) {
+                const current = ensureRunState();
+                current.round.wallStatus = getAutomationErrorMessage(error);
+                writeRunState(current);
+                console.warn(`[${APP.shortName}] Partir Muralhas.`, error);
+            }
+        } finally {
+            if (generation === state.farmGeneration) {
+                state.farmRunning = false;
+                if (automationCanRun() && state.ownsWorker) {
+                    if (nextDelay && state.settings.wallBreaker.enabled) scheduleFarmStep(nextDelay);
+                    else finishWallBreakerPhase(ensureRunState());
+                }
+            }
+        }
+    }
+
+    async function readWallTroopAvailability(sourceId) {
+        const page = await requestBackgroundPage(buildActiveCommandsUrl(sourceId, 'command'), APP.requestTimeoutMs);
+        const url = new URL(page.url, window.location.href);
+        const form = new DOMParser().parseFromString(page.text, 'text/html').querySelector('#command-data-form');
+        if (url.origin !== window.location.origin || url.searchParams.get('village') !== sourceId || !form) {
+            throw new Error('Não foi possível ler as tropas da aldeia de origem.');
+        }
+        const field = form && findRallyUnitInput(form, 'sword');
+        if (!field) return { sword: 0 };
+        const sword = field.disabled ? 0 : readRallyUnitCount(field, form.querySelector('#units_entry_all_sword'));
+        return { sword };
     }
 
     function markFarmModelExhausted(model) {
@@ -2413,13 +2705,14 @@
 
     function hasConfiguredFarmWork(mode) {
         const settings = state.settings || loadSettings();
-        return settings.spy.enabled || Object.values(settings.models).some(model => farmModelIsConfigured(model, mode));
+        return settings.spy.enabled || settings.wallBreaker.enabled ||
+            Object.values(settings.models).some(model => farmModelIsConfigured(model, mode));
     }
 
     function missingFarmWorkMessage(mode) {
         return mode === 'assistant'
-            ? 'Ativa um dos modelos A/B/C do AutoFarm ou o Modelo Espião BB.'
-            : 'Define as tropas de um modelo ativo na Praça de Reuniões ou ativa o Modelo Espião BB.';
+            ? 'Ativa um modelo A/B/C, o Modelo Espião BB ou Partir Muralhas.'
+            : 'Define tropas num modelo ativo ou ativa o Modelo Espião BB ou Partir Muralhas.';
     }
 
     function shouldLeaveVillageAfterNoTroops(model) {
@@ -2898,6 +3191,7 @@
         }
         if (run.round.phase === 'changing_village') {
             run.round.farmStatus = '';
+            run.round.wallStatus = '';
             state.rallyLastRejection = '';
         }
         run.round.phase = 'farming';
@@ -3056,6 +3350,7 @@
         run.round.exhaustedModels = [];
         run.round.visitedPages = [];
         run.round.farmStatus = '';
+        run.round.wallStatus = '';
         state.rallyLastRejection = '';
         setSpyStatus(state.settings?.spy?.enabled ? 'Pronto' : 'Inativo');
         state.skippedTargets.clear();
@@ -3162,9 +3457,11 @@
             target,
             distance: Math.hypot(target.x - origin.x, target.y - origin.y),
         })).sort((first, second) => first.distance - second.distance || first.target.id - second.target.id);
+        const wallJobs = state.settings.wallBreaker?.enabled ? readWallJobs() : null;
 
         for (const { target, distance } of candidates) {
             if (!target.barbarian || distance === 0) continue;
+            if (wallJobs && wallBreakerReservesTarget(target, wallJobs)) continue;
             if (run.round.targets[target.key]) {
                 sent += 1;
                 continue;
@@ -3294,8 +3591,10 @@
     function findNextAssistantTask(targets, run) {
         const sourceId = getVillageId();
         const activeCounts = getActiveAttackCounts();
+        const wallJobs = state.settings.wallBreaker?.enabled ? readWallJobs() : null;
         for (const target of targets) {
             if (assistantTargetWasProcessed(run, target) || target.distance === 0 || target.id === sourceId) continue;
+            if (wallJobs && wallBreakerReservesTarget(target, wallJobs)) continue;
             for (const [model, config] of Object.entries(state.settings.models)) {
                 if (!assistantModelCanSend(model, config, target, run, activeCounts)) continue;
                 const task = getAssistantFarmTask(target, model);
@@ -3457,6 +3756,13 @@
         )).length;
     }
 
+    function addConfirmedTargetCommand(target) {
+        if (!state.targetCommands) return;
+        const keys = new Set([target.key || `coord:${target.x}|${target.y}`]);
+        if (target.id) keys.add(`village:${target.id}`);
+        state.targetCommands.commands.push({ keys });
+    }
+
     async function loadRecentFarmReportTargets(villages) {
         const playerId = String(window.game_data?.player?.id || '');
         if (!/^[1-9]\d*$/.test(playerId)) throw new Error('Não foi possível identificar o jogador dos relatórios.');
@@ -3476,7 +3782,7 @@
         const barbarians = new Map(villages.map(village => [
             `${village.x}|${village.y}`, village,
         ]));
-        const cacheKey = `${keys.run}.reportDetails.v5.${playerId}`;
+        const cacheKey = `${keys.run}.reportDetails.v6.${playerId}`;
         const cache = readFarmReportDetailsCache(cacheKey);
         const targets = new Map();
         const unreadableTargets = new Set();
@@ -3524,6 +3830,11 @@
                 color: resolveFarmReportColor(report.color, detail),
                 lootType: detail.lootType === 'scouting' ? 'scouting' : report.lootMarker || detail.lootType || report.lootType,
                 wall: detail.wall,
+                wallDamage: detail.wallDamage,
+                sourceId: detail.sourceId,
+                soloScout: detail.soloScout,
+                siegeReport: detail.siegeReport,
+                allTroopsLost: detail.allTroopsLost,
                 reportId: report.id,
             });
         }
@@ -3746,11 +4057,16 @@
 
         const results = doc.querySelector('#attack_results,#attack_loot,#attack_haul,#attack_spoils');
         const troops = readFarmReportAttackerTroops(attacker, doc.querySelector('#attack_info_att_units'));
+        const source = attacker.querySelector('a[href*="screen=info_village"][href*="id="]');
         const explicitColor = normalizeReportColor(content?.getAttribute('data-report-color'));
         const reportedColor = explicitColor || readFarmReportColor(content);
         return {
             ...coords,
             villageId,
+            sourceId: getFarmReportLinkId(source, base),
+            soloScout: troops.scoutOnly && troops.sent === 1,
+            siegeReport: troops.siege,
+            allTroopsLost: troops.sent > 0 && troops.lost === troops.sent,
             explicitColor,
             reportedColor,
             color: troops.scoutOnly
@@ -3760,6 +4076,7 @@
                 readFarmLootMarker(results) || readFarmLootMarker(content) || readFarmLootTable(results) || readFarmLootTable(content)
             ),
             wall: readFarmReportWall(doc),
+            wallDamage: troops.siege ? readFarmReportWall(doc, true) : null,
         };
     }
 
@@ -3835,7 +4152,7 @@
     }
 
     function readFarmReportAttackerTroops(attacker, unitTable) {
-        const empty = { sent: null, lost: null, scoutOnly: false };
+        const empty = { sent: null, lost: null, scoutOnly: false, siege: false };
         const table = unitTable || attacker.querySelector('#attack_info_att_units') ||
             Array.from(attacker.querySelectorAll('table')).find(candidate => (
                 candidate.querySelector('img[src*="unit_"]') &&
@@ -3855,6 +4172,9 @@
                 troops.sent = total;
                 troops.scoutOnly = total > 0 && unitIcons.length === counts.length && counts.every((amount, index) => (
                     amount === 0 || /unit_spy(?:[._/]|$)/i.test(unitIcons[index].getAttribute('src'))
+                ));
+                troops.siege = unitIcons.length === counts.length && counts.some((amount, index) => (
+                    amount >= 5 && /unit_(?:ram|catapult)(?:[._/]|$)/i.test(unitIcons[index].getAttribute('src'))
                 ));
             }
             if (/^(?:baixas|perdas|losses|verluste|pertes)\b/.test(heading)) troops.lost = total;
@@ -3975,14 +4295,17 @@
         return null;
     }
 
-    function readFarmReportWall(doc) {
-        for (const row of doc.querySelectorAll('#attack_spy tr, #attack_spy_buildings tr, #attack_results tr')) {
+    function readFarmReportWall(doc, damageOnly = false) {
+        const selector = damageOnly ? '#attack_results tr' : '#attack_spy tr, #attack_spy_buildings tr, #attack_results tr';
+        for (const row of doc.querySelectorAll(selector)) {
             const label = normalizeText(row.cells[0]?.textContent);
-            if (!/^(?:muralha|wall|muro)\b/.test(label) && !row.querySelector('img[src*="/wall."]')) continue;
+            if (!/^(?:muralha|wall|muro)\b/.test(label) &&
+                !row.querySelector('img[src*="/wall."],[data-building="wall"],.icon.building.wall')) continue;
             const value = normalizeText(row.cells[1]?.textContent || row.textContent);
-            const level = value.match(/(?:para|to|auf)\s+(?:(?:nivel|level|stufe)\s+)?(\d{1,2})\b/) ||
-                value.match(/^(?:(?:nivel|level|stufe|muralha|wall|muro)\s*[:=]?\s*)?(\d{1,2})$/);
+            const level = value.match(/(?:\b(?:para|to|auf)\s+|[→>]\s*)(?:(?:o\s+)?(?:nivel|level|stufe)\s+)?(\d{1,2})\b/) ||
+                (!damageOnly && value.match(/^(?:(?:nivel|level|stufe|muralha|wall|muro)\s*[:=]?\s*)?(\d{1,2})$/));
             if (level && Number(level[1]) <= 20) return Number(level[1]);
+            if (damageOnly && /^(?:(?:a |the )?(?:muralha|wall)\s+)?(?:(?:foi|was)\s+)?(?:(?:totalmente|completely)\s+)?(?:destruida|destruido|destroyed|zerstort|detruit)[.!]?$/.test(value)) return 0;
         }
         return null;
     }
@@ -4035,6 +4358,8 @@
                 assistantId(readAssistantNativeArguments(button)?.target);
             const coords = getCoordinates(link?.textContent) || getCoordinates(row.textContent);
             if (!id && !coords) return [];
+            const reportLink = row.querySelector('a[href*="screen=report"][href*="view="]');
+            const reportId = assistantUrl(reportLink?.getAttribute('href'))?.searchParams.get('view') || '';
             const distanceNode = row.querySelector('[data-distance],td.distance,td[class*="distance"]');
             const distanceText = String(distanceNode?.getAttribute('data-distance') || distanceNode?.textContent || '').trim().replace(',', '.');
             const distance = origin && coords ? Math.hypot(coords.x - origin.x, coords.y - origin.y)
@@ -4045,6 +4370,7 @@
                 key: coords ? `coord:${coords.x}|${coords.y}` : `village:${id}`,
                 row,
                 color: readAssistantReportColor(row),
+                reportId,
                 lootType: readAssistantLootType(row),
                 wall: readAssistantWall(row),
                 distance,
@@ -4348,7 +4674,7 @@
         return null;
     }
 
-    async function sendRallyFarmAttack(target, units, sourceId, canSend) {
+    async function sendRallyFarmAttack(target, units, sourceId, canSend, { catapultBuilding = null } = {}) {
         const originId = String(sourceId || '');
         const destination = {
             id: /^\d+$/.test(String(target?.id || '')) && Number(target.id) > 0 ? String(target.id) : '',
@@ -4371,6 +4697,9 @@
             (origin?.x === destination.x && origin?.y === destination.y)
         ) {
             return rallyAttackFailure('Origem, alvo ou tropas do modelo inválidos.');
+        }
+        if (catapultBuilding !== null && (!requestedUnits.includes('catapult') || catapultBuilding !== 'wall')) {
+            return rallyAttackFailure('O alvo de cerco requer catapultas apontadas à muralha.');
         }
 
         let initialLoaded = false;
@@ -4449,6 +4778,9 @@
             const confirmationData = serializeGameForm(confirmationForm);
             const targetError = rallyAttackDestinationError(confirmationForm, destination, originId, true);
             if (targetError) return rallyAttackFailure(targetError);
+            if (catapultBuilding && !setRallyCatapultBuilding(confirmationForm, confirmationData, catapultBuilding)) {
+                return rallyAttackFailure('O jogo não disponibilizou a muralha como alvo das catapultas.');
+            }
             if (/^(?:support|apoio|suporte)$/i.test(String(confirmationData.get('type') || confirmationData.get('command_type') || ''))) {
                 return rallyAttackFailure('A confirmação apresentada pelo jogo corresponde a um apoio.');
             }
@@ -4520,6 +4852,15 @@
     function findRallyUnitInput(form, unit) {
         return form.querySelector(`input[name="${unit}"]:not([type=hidden]),input[name="units[${unit}]"]:not([type=hidden])`) ||
             form.querySelector(`input[name="${unit}"],input[name="units[${unit}]"]`);
+    }
+
+    function setRallyCatapultBuilding(form, data, building) {
+        const field = form.querySelector('select[name="building"]');
+        if (!field || field.disabled || field.matches(':disabled')) return false;
+        const option = Array.from(field.options).find(entry => entry.value === building && !entry.matches(':disabled'));
+        if (!option) return false;
+        data.set(field.name, option.value);
+        return true;
     }
 
     function applyRallyCoordinates(form, data, target) {
@@ -5392,6 +5733,7 @@
             'changing_page',
             'changing_village',
             'farming',
+            'breaking_walls',
             'spying',
             'end_reloading',
             'waiting',
@@ -5405,6 +5747,7 @@
             phase: allowed.has(source.phase) ? source.phase : 'farming',
             mode: normalizeFarmMode(source.mode),
             farmStatus: typeof source.farmStatus === 'string' ? source.farmStatus.slice(0, 480) : '',
+            wallStatus: typeof source.wallStatus === 'string' ? source.wallStatus.slice(0, 200) : '',
             pauseUntil: Math.max(0, Number(source.pauseUntil) || 0),
             farmCompleted: source.farmCompleted === true,
             targets: normalizeRoundTargets(source.targets),
@@ -5486,6 +5829,7 @@
         localStorage.setItem(keys.run, JSON.stringify(run));
         renderModelCounts();
         renderGroupRoundStatus(run.round);
+        renderWallBreakerStatus(run.round);
         return run;
     }
 
@@ -5658,6 +6002,7 @@
         const generalSource = source.general || {};
         const farmSource = source.farm || {};
         const spySource = source.spy || {};
+        const wallBreakerSource = source.wallBreaker || {};
 
         ['a', 'b', 'c'].forEach(modelKey => {
             const fallback = DEFAULT_SETTINGS.models[modelKey];
@@ -5719,6 +6064,13 @@
                     : DEFAULT_SETTINGS.farm.groupId,
             },
             models,
+            wallBreaker: {
+                enabled: booleanValue(wallBreakerSource.enabled, DEFAULT_SETTINGS.wallBreaker.enabled),
+                profile: ['offensive', 'defensive'].includes(wallBreakerSource.profile)
+                    ? wallBreakerSource.profile : DEFAULT_SETTINGS.wallBreaker.profile,
+                siege: ['ram', 'catapult', 'both'].includes(wallBreakerSource.siege)
+                    ? wallBreakerSource.siege : DEFAULT_SETTINGS.wallBreaker.siege,
+            },
             spy: {
                 enabled: booleanValue(spySource.enabled, DEFAULT_SETTINGS.spy.enabled),
                 scoutsPerVillage: integerValue(
