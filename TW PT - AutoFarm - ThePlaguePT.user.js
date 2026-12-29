@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW PT - AutoFarm - ThePlaguePT
 // @namespace    theplaguept.tw.autofarm
-// @version      1.7.0
+// @version      1.7.1
 // @description  AutoFarm pelo Assistente de Saque ou pela Praça de Reuniões, cruzando mapa e relatórios.
 // @author       ThePlaguePT
 // @icon         https://i.imgur.com/JXzrSKy.jpeg
@@ -27,7 +27,7 @@
     const APP = Object.freeze({
         name: 'TW PT - AutoFarm - ThePlaguePT',
         shortName: 'TW PT - AutoFarm',
-        version: '1.7.0',
+        version: '1.7.1',
         id: 'twPtAutoFarm',
         buttonId: 'auto-farm-a-toggle',
         toolbarId: 'tp-theplaguept-script-bar',
@@ -57,6 +57,7 @@
         reportScanLimit: 1000,
         reportDetailsCacheLimit: 1500,
         wallReportWaitMs: 24 * 60 * 60 * 1000,
+        wallReportRefreshMs: 15000,
     });
     const APP_DISPLAY_TITLE = `${APP.name} v${APP.version}`;
     const UNIT_MINUTES_PER_FIELD = Object.freeze({
@@ -183,6 +184,7 @@
         skippedTargets: new Set(),
         rallyLastRejection: '',
         mapLoad: null,
+        wallReportLoad: null,
         navigatingWorker: false,
         workerWindow: null,
         managerOpenedWorker: false,
@@ -2483,8 +2485,12 @@
     function wallBreakerReservesTarget(target, jobs) {
         const job = target.id ? jobs[target.id] : Object.values(jobs).find(entry => entry.x === target.x && entry.y === target.y);
         if (!job) return target.color === 'yellow';
-        if (job.stage !== 'done') return true;
+        if (job.stage !== 'done' || isLegacyWallDone(job)) return true;
         return target.color === 'yellow' && isNewerWallReport(target.reportId, job.afterReportId);
+    }
+
+    function isLegacyWallDone(job) {
+        return job.stage === 'done' && job.wall == null && !job.outcome;
     }
 
     function isNewerWallReport(reportId, previousId) {
@@ -2502,6 +2508,13 @@
     }
 
     function selectWallAction(target, job, now) {
+        if (job && isLegacyWallDone(job) && target?.reportId === job.afterReportId) {
+            if (isWallReportFromOrigin(target, job) && isWallScoutReport(target) && Number.isInteger(target.wall) && target.wall > 0) {
+                return { type: 'advance', stage: 'ready', baseline: target.reportId, wall: target.wall };
+            }
+            const message = isWallScoutReport(target) && target.wall === 0 ? 'Muralha a zero' : 'O relatório não revelou o nível da muralha';
+            return { type: 'done', baseline: target.reportId, message };
+        }
         if (!job || job.stage === 'done') {
             if (target?.color === 'yellow' && (!job || isNewerWallReport(target.reportId, job.afterReportId))) {
                 return { type: 'scout', baseline: target.reportId };
@@ -2509,24 +2522,24 @@
             return null;
         }
         if (job.stage === 'scouting' || job.stage === 'sieging' || job.stage === 'verifying') {
-            if (now < job.reviewAt) return null;
             const newer = isNewerWallReport(target?.reportId, job.afterReportId);
-            const fromOrigin = newer && target.sourceId === job.sourceId;
+            const fromOrigin = newer && isWallReportFromOrigin(target, job);
             if (job.stage === 'sieging') {
                 if (fromOrigin && target.siegeReport) {
                     if (target.allTroopsLost) return { type: 'done', baseline: target.reportId, message: 'O último cerco perdeu todas as tropas' };
                     if (target.wallDamage === 0) return { type: 'done', baseline: target.reportId, message: 'Muralha a zero' };
+                    if (now < job.reviewAt) return null;
                     if (Number.isInteger(target.wallDamage)) {
                         if (target.wallDamage >= job.wall) return { type: 'done', baseline: target.reportId, message: 'Sem progresso no último cerco' };
                         return { type: 'advance', stage: 'ready', baseline: target.reportId, wall: target.wallDamage };
                     }
                 }
+                if (now < job.reviewAt) return null;
                 return { type: 'scout', stage: 'verifying', baseline: newer ? target.reportId : job.afterReportId };
             }
-            if (fromOrigin && target.soloScout) {
-                if (target.color !== 'blue' || !Number.isInteger(target.wall)) {
-                    return { type: 'done', baseline: target.reportId, message: 'O batedor não confirmou o nível da muralha' };
-                }
+            if (fromOrigin && isWallScoutReport(target)) {
+                if (target.allTroopsLost) return { type: 'done', baseline: target.reportId, message: 'O batedor perdeu-se' };
+                if (!Number.isInteger(target.wall)) return { type: 'done', baseline: target.reportId, message: 'O relatório azul não revelou o nível da muralha' };
                 if (target.wall === 0) return { type: 'done', baseline: target.reportId, message: 'Muralha a zero' };
                 if (job.stage === 'verifying' && target.wall >= job.wall) {
                     return { type: 'done', baseline: target.reportId, message: 'Sem progresso no último cerco' };
@@ -2539,6 +2552,32 @@
             return null;
         }
         return { type: 'siege', baseline: job.afterReportId, wall: job.wall };
+    }
+
+    function isWallReportFromOrigin(report, job) {
+        if (report.sourceId) return report.sourceId === job.sourceId;
+        return Boolean(job.sourceCoord && report.sourceCoord === job.sourceCoord);
+    }
+
+    function isWallScoutReport(report) {
+        if (report.soloScout && report.allTroopsLost) return true;
+        return report.color === 'blue' && (report.soloScout || report.troopsRead === false);
+    }
+
+    async function getWallReports(run, villages, jobs) {
+        const key = farmTargetCacheKey(run);
+        const cached = state.wallReportLoad;
+        if (cached?.key !== key || Date.now() >= cached.expiresAt) {
+            const pending = new Map(villages.flatMap(village => {
+                const job = jobs[village.id];
+                return job && (isLegacyWallDone(job) || ['scouting', 'sieging', 'verifying'].includes(job.stage))
+                    ? [[`${village.x}|${village.y}`, job]] : [];
+            }));
+            if (!pending.size) return new Map();
+            const reports = await loadRecentFarmReportTargets(villages, pending);
+            state.wallReportLoad = { key, expiresAt: Date.now() + APP.wallReportRefreshMs, reports };
+        }
+        return state.wallReportLoad.reports;
     }
 
     async function runWallBreakerPhase(run) {
@@ -2561,7 +2600,12 @@
             const origin = getOriginCoordinates();
             if (!origin) throw new Error('Não foi possível ler a aldeia de origem.');
             const jobs = readWallJobs();
+            for (const job of Object.values(jobs)) {
+                if (!job.sourceCoord && job.sourceId === sourceId) job.sourceCoord = `${origin.x}|${origin.y}`;
+            }
             const data = await getRoundMapFarmData(run);
+            if (!canContinue()) return;
+            const wallReports = await getWallReports(run, data.villages, jobs);
             if (!canContinue()) return;
             const candidates = new Map(data.targets.map(target => [String(target.id), { village: target, report: target }]));
             const mapVillages = new Map(data.villages.map(village => [String(village.id), village]));
@@ -2571,7 +2615,7 @@
                 if (!village || village.x !== job.x || village.y !== job.y) {
                     delete jobs[id];
                     removedJobs = true;
-                } else if (job.stage !== 'done' && !candidates.has(id)) {
+                } else if ((job.stage !== 'done' || isLegacyWallDone(job)) && !candidates.has(id)) {
                     candidates.set(id, { village });
                 }
             }
@@ -2581,18 +2625,26 @@
             })).sort((a, b) => a.distance - b.distance || a.village.id - b.village.id);
             let homeUnits = null;
             let observed = '';
+            let waiting = '';
             const missingTroops = new Set();
             for (const { village, report, distance } of byDistance) {
                 if (!distance) continue;
                 const id = String(village.id);
                 const job = jobs[id];
-                const action = selectWallAction(report, job, Date.now());
-                if (!action) continue;
                 const coordinates = `${village.x}|${village.y}`;
+                const relevantReport = job && (job.stage !== 'done' || isLegacyWallDone(job)) ? wallReports.get(id) : report;
+                let action = selectWallAction(relevantReport, job, Date.now());
+                if (!action && job?.stage === 'done') action = selectWallAction(report, job, Date.now());
+                if (!action) {
+                    if (job?.stage === 'scouting' || job?.stage === 'verifying') waiting ||= `${coordinates} · A aguardar o relatório do batedor`;
+                    if (job?.stage === 'sieging') waiting ||= `${coordinates} · A aguardar o resultado ou o regresso do cerco`;
+                    continue;
+                }
                 if (action.type === 'advance' || action.type === 'done') {
                     jobs[id] = {
                         ...job, stage: action.stage || 'done', wall: action.wall ?? job.wall,
                         afterReportId: action.baseline,
+                        outcome: action.message || '',
                     };
                     saveWallJobs(jobs);
                     if (action.type === 'done') {
@@ -2616,6 +2668,7 @@
                     const travelMs = distance * getFarmUnitsTravelSpeed(units) * 60000 * unitSpeed;
                     jobs[id] = {
                         x: village.x, y: village.y, sourceId, afterReportId: action.baseline,
+                        sourceCoord: `${origin.x}|${origin.y}`,
                         wall: action.wall ?? job?.wall ?? null,
                         reviewAt: Date.now() + Math.ceil(travelMs) * (scouting ? 1 : 2) + APP.impactSafetyMs,
                         stage: scouting ? action.stage || 'scouting' : 'sieging',
@@ -2640,12 +2693,12 @@
                         missingTroops.add(action.type);
                         continue;
                     }
+                    if (!result.captcha && !result.cancelled && !result.sourceUnavailable) continue;
                 }
                 break;
             }
             if (!observed) {
-                observed = Object.values(jobs).some(job => job.stage !== 'done')
-                    ? 'A aguardar relatórios ou tropas' : 'Sem aldeias elegíveis';
+                observed = waiting || ensureRunState().round.wallStatus || 'Sem aldeias elegíveis';
             }
             const current = ensureRunState();
             current.round.wallStatus = observed;
@@ -3191,7 +3244,6 @@
         }
         if (run.round.phase === 'changing_village') {
             run.round.farmStatus = '';
-            run.round.wallStatus = '';
             state.rallyLastRejection = '';
         }
         run.round.phase = 'farming';
@@ -3350,7 +3402,6 @@
         run.round.exhaustedModels = [];
         run.round.visitedPages = [];
         run.round.farmStatus = '';
-        run.round.wallStatus = '';
         state.rallyLastRejection = '';
         setSpyStatus(state.settings?.spy?.enabled ? 'Pronto' : 'Inativo');
         state.skippedTargets.clear();
@@ -3763,7 +3814,7 @@
         state.targetCommands.commands.push({ keys });
     }
 
-    async function loadRecentFarmReportTargets(villages) {
+    async function loadRecentFarmReportTargets(villages, wallJobs = null) {
         const playerId = String(window.game_data?.player?.id || '');
         if (!/^[1-9]\d*$/.test(playerId)) throw new Error('Não foi possível identificar o jogador dos relatórios.');
 
@@ -3777,12 +3828,12 @@
 
         const { reports, limited } = await loadRecentAttackReportList(url);
         const scanned = reports.length;
-        if (!scanned) return { targets: [], scanned, limited, unresolvedIds: [] };
+        if (!scanned) return wallJobs ? new Map() : { targets: [], scanned, limited, unresolvedIds: [] };
         const barbariansById = new Map(villages.map(village => [String(village.id), village]));
         const barbarians = new Map(villages.map(village => [
             `${village.x}|${village.y}`, village,
         ]));
-        const cacheKey = `${keys.run}.reportDetails.v6.${playerId}`;
+        const cacheKey = `${keys.run}.reportDetails.v7.${playerId}`;
         const cache = readFarmReportDetailsCache(cacheKey);
         const targets = new Map();
         const unreadableTargets = new Set();
@@ -3792,7 +3843,13 @@
         let validatedDetails = 0;
         for (const report of reports) {
             if (!automationCanRun()) break;
-            if (report.targetHint && (
+            if (wallJobs) {
+                if (!wallJobs.size) break;
+                if (report.targetHint && !wallJobs.has(report.targetHint) && !isScoutingReportColor(report.color)) continue;
+                if (report.targetHint && wallJobs.has(report.targetHint)) {
+                    if (!wallReportMatchesBaseline(report.id, wallJobs.get(report.targetHint))) continue;
+                } else if (!Array.from(wallJobs.values()).some(job => wallReportMatchesBaseline(report.id, job))) continue;
+            } else if (report.targetHint && (
                 !barbarians.has(report.targetHint) || targets.has(report.targetHint) || unreadableTargets.has(report.targetHint)
             )) continue;
 
@@ -3811,7 +3868,7 @@
                     if (state.captchaPaused || !automationCanRun() || isCommandRateLimitMessage(message) || /\(429\)/.test(message)) throw error;
                     lastDetailError = error;
                     detailFailures += 1;
-                    if (report.targetHint) unreadableTargets.add(report.targetHint);
+                    if (!wallJobs && report.targetHint) unreadableTargets.add(report.targetHint);
                     continue;
                 }
                 cache.set(report.id, detail);
@@ -3822,8 +3879,8 @@
             const village = barbariansById.get(detail.villageId);
             if (!village || (Number.isInteger(detail.x) && (detail.x !== village.x || detail.y !== village.y))) continue;
             const coord = `${village.x}|${village.y}`;
-            if (targets.has(coord) || unreadableTargets.has(coord)) continue;
-            targets.set(coord, {
+            if (!wallJobs && (targets.has(coord) || unreadableTargets.has(coord))) continue;
+            const target = {
                 ...village,
                 key: `coord:${coord}`,
                 barbarian: true,
@@ -3832,11 +3889,22 @@
                 wall: detail.wall,
                 wallDamage: detail.wallDamage,
                 sourceId: detail.sourceId,
+                sourceCoord: detail.sourceCoord,
                 soloScout: detail.soloScout,
+                troopsRead: detail.troopsRead,
                 siegeReport: detail.siegeReport,
                 allTroopsLost: detail.allTroopsLost,
                 reportId: report.id,
-            });
+            };
+            if (wallJobs) {
+                const job = wallJobs.get(coord);
+                if (!job || !wallReportMatchesBaseline(report.id, job) || !isWallReportFromOrigin(target, job)) continue;
+                if (!isLegacyWallDone(job) && (job.stage === 'sieging' ? !target.siegeReport : !isWallScoutReport(target))) continue;
+                targets.set(String(village.id), target);
+                wallJobs.delete(coord);
+            } else {
+                targets.set(coord, target);
+            }
         }
         if (cacheChanged) {
             // Conservar os relatórios mais recentes evita voltar a ler páginas completas na ronda seguinte.
@@ -3851,12 +3919,17 @@
             console.warn(`[${APP.shortName}] ${detailFailures} relatório(s) recente(s) indisponível(is).`, lastDetailError);
             if (!validatedDetails) throw new Error('Não foi possível ler os detalhes dos relatórios recentes.');
         }
+        if (wallJobs) return targets;
         return {
             targets: Array.from(targets.values()),
             scanned,
             limited,
             unresolvedIds: Array.from(unreadableTargets, coordinate => barbarians.get(coordinate).id),
         };
+    }
+
+    function wallReportMatchesBaseline(id, job) {
+        return isLegacyWallDone(job) ? id === job.afterReportId : isNewerWallReport(id, job.afterReportId);
     }
 
     function readFarmReportDetailsCache(cacheKey) {
@@ -4057,14 +4130,18 @@
 
         const results = doc.querySelector('#attack_results,#attack_loot,#attack_haul,#attack_spoils');
         const troops = readFarmReportAttackerTroops(attacker, doc.querySelector('#attack_info_att_units'));
-        const source = attacker.querySelector('a[href*="screen=info_village"][href*="id="]');
+        const source = attacker.querySelector('a[href*="screen=info_village"]');
+        const origin = getCoordinates(source?.textContent) || getCoordinates(source?.closest('tr')?.textContent) ||
+            getCoordinates(attacker.textContent);
         const explicitColor = normalizeReportColor(content?.getAttribute('data-report-color'));
         const reportedColor = explicitColor || readFarmReportColor(content);
         return {
             ...coords,
             villageId,
             sourceId: getFarmReportLinkId(source, base),
+            sourceCoord: origin ? `${origin.x}|${origin.y}` : '',
             soloScout: troops.scoutOnly && troops.sent === 1,
+            troopsRead: troops.read,
             siegeReport: troops.siege,
             allTroopsLost: troops.sent > 0 && troops.lost === troops.sent,
             explicitColor,
@@ -4152,30 +4229,33 @@
     }
 
     function readFarmReportAttackerTroops(attacker, unitTable) {
-        const empty = { sent: null, lost: null, scoutOnly: false, siege: false };
+        const empty = { sent: null, lost: null, read: false, scoutOnly: false, siege: false };
         const table = unitTable || attacker.querySelector('#attack_info_att_units') ||
             Array.from(attacker.querySelectorAll('table')).find(candidate => (
                 candidate.querySelector('img[src*="unit_"]') &&
                 !Array.from(candidate.querySelectorAll('table')).some(nested => nested.querySelector('img[src*="unit_"]'))
             ));
         if (!table) return empty;
-        const unitIcons = Array.from(table.querySelectorAll('img[src*="unit_"]'));
+        const rows = Array.from(table.rows || table.querySelectorAll('tr'));
+        const unitHeader = rows.find(row => row.querySelector('img[src*="unit_"]')) ||
+            rows.find(row => row.querySelector('th[data-unit],th [data-unit]'));
+        const unitKeys = Array.from(unitHeader?.cells || [], cell => {
+            const item = cell.querySelector('img[src*="unit_"],[data-unit]');
+            return cell.getAttribute('data-unit') || item?.getAttribute('data-unit') || item?.getAttribute('src')?.match(/unit_([a-z]+)(?:[._/]|$)/i)?.[1];
+        }).filter(Boolean);
         const troops = { ...empty };
-        for (const row of table.rows || table.querySelectorAll('tr')) {
-            if (row.querySelector('img[src*="unit_"]')) continue;
+        for (const row of rows) {
+            if (row === unitHeader || row.querySelector('img[src*="unit_"]')) continue;
             const [label, ...cells] = Array.from(row.cells);
             const heading = normalizeText(label?.textContent);
             if (!cells.length || cells.some(cell => !/^\d[\d.\s]*$/.test(cell.textContent.trim()))) continue;
             const counts = cells.map(cell => Number(cell.textContent.replace(/[.\s]/g, '')));
             const total = counts.reduce((sum, amount) => sum + amount, 0);
-            if (/^(?:quantidade|tropas|quantity|amount|anzahl|nombre)\b/.test(heading)) {
+            if (/^(?:quantidade|tropas|unidades|numero|quantity|amount|anzahl|nombre)\b/.test(heading)) {
                 troops.sent = total;
-                troops.scoutOnly = total > 0 && unitIcons.length === counts.length && counts.every((amount, index) => (
-                    amount === 0 || /unit_spy(?:[._/]|$)/i.test(unitIcons[index].getAttribute('src'))
-                ));
-                troops.siege = unitIcons.length === counts.length && counts.some((amount, index) => (
-                    amount >= 5 && /unit_(?:ram|catapult)(?:[._/]|$)/i.test(unitIcons[index].getAttribute('src'))
-                ));
+                troops.read = unitKeys.length === counts.length;
+                troops.scoutOnly = total > 0 && troops.read && counts.every((amount, index) => amount === 0 || unitKeys[index] === 'spy');
+                troops.siege = troops.read && counts.some((amount, index) => amount >= 5 && ['ram', 'catapult'].includes(unitKeys[index]));
             }
             if (/^(?:baixas|perdas|losses|verluste|pertes)\b/.test(heading)) troops.lost = total;
         }
@@ -4306,6 +4386,18 @@
                 (!damageOnly && value.match(/^(?:(?:nivel|level|stufe|muralha|wall|muro)\s*[:=]?\s*)?(\d{1,2})$/));
             if (level && Number(level[1]) <= 20) return Number(level[1]);
             if (damageOnly && /^(?:(?:a |the )?(?:muralha|wall)\s+)?(?:(?:foi|was)\s+)?(?:(?:totalmente|completely)\s+)?(?:destruida|destruido|destroyed|zerstort|detruit)[.!]?$/.test(value)) return 0;
+        }
+        if (!damageOnly) {
+            for (const section of doc.querySelectorAll('#attack_spy,#attack_spy_buildings')) {
+                for (const cell of section.querySelectorAll('[data-building="wall"],[data-wall-level],td,li')) {
+                    if (cell.querySelector('td,li')) continue;
+                    const marked = cell.getAttribute('data-wall-level') ?? (cell.getAttribute('data-building') === 'wall' ? cell.getAttribute('data-level') : null);
+                    if (/^(?:[0-9]|1\d|20)$/.test(marked || '')) return Number(marked);
+                    const text = normalizeText(cell.textContent);
+                    const level = text.match(/\b(?:muralha|wall|muro)\s*[:=]?\s*(?:\(\s*)?(?:(?:nivel|level|stufe)\s*:?[\s]*)?(0|[1-9]|1\d|20)(?![\d.,|])/);
+                    if (level) return Number(level[1]);
+                }
+            }
         }
         return null;
     }
