@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW PT - AutoFarm - ThePlaguePT
 // @namespace    theplaguept.tw.autofarm
-// @version      1.6.1
+// @version      1.6.2
 // @description  AutoFarm pelo Assistente de Saque ou pela Praça de Reuniões, cruzando mapa e relatórios.
 // @author       ThePlaguePT
 // @icon         https://i.imgur.com/JXzrSKy.jpeg
@@ -27,7 +27,7 @@
     const APP = Object.freeze({
         name: 'TW PT - AutoFarm - ThePlaguePT',
         shortName: 'TW PT - AutoFarm',
-        version: '1.6.1',
+        version: '1.6.2',
         id: 'twPtAutoFarm',
         buttonId: 'auto-farm-a-toggle',
         toolbarId: 'tp-theplaguept-script-bar',
@@ -94,6 +94,7 @@
         workerOpening: `twPtAutoFarm.v1.${world}.workerOpening`,
         workerNotice: `twPtAutoFarm.v1.${world}.workerNotice`,
         settings: `twPtAutoFarm.v1.${world}.settings`,
+        settingsCollapsed: `twPtAutoFarm.v1.${world}.settingsCollapsed`,
         run: `twPtAutoFarm.v1.${world}.run`,
         spyHistory: `twPtAutoFarm.v1.${world}.spyHistory`,
         activeAttacks: `twPtAutoFarm.v1.${world}.activeAttacks`,
@@ -264,6 +265,9 @@
 
     function bindEvents() {
         window.addEventListener('storage', event => {
+            if (event.key === keys.settingsCollapsed && event.storageArea === localStorage) {
+                renderSettingsDisclosure(event.newValue === '1');
+            }
             if (event.key === keys.enabled) {
                 if (isEnabled() && isManagedWorker() && !state.captchaPaused) {
                     startWorker();
@@ -646,15 +650,19 @@
             #${APP.statusId}[data-state="off"] [data-role="state"]{color:#8a1c17}
             #${APP.settingsId}{margin:6px 0 9px;border:1px solid #c8a86a;background:#f6e8bd;color:#3c2a14;font:11px Verdana,Arial,sans-serif;box-sizing:border-box}
             #${APP.settingsId} *{box-sizing:border-box}
-            #${APP.settingsId} .af-settings-title{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 10px;border-bottom:1px solid #d3b97d;background:linear-gradient(to bottom,#f9edca,#f0dca8);font:17px Georgia,'Times New Roman',serif;color:#3d2915}
+            #${APP.settingsId} .af-settings-title{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 10px;padding:6px 10px;background:linear-gradient(to bottom,#f9edca,#f0dca8);font:17px Georgia,'Times New Roman',serif;color:#3d2915}
             #${APP.settingsId} .af-settings-title small{font:10px Verdana,Arial,sans-serif;color:#80643b}
-            #${APP.settingsId} .af-settings-actions{display:flex;align-items:center;gap:8px}
+            #${APP.settingsId} .af-settings-actions{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px}
+            #${APP.settingsId} .af-settings-disclosure{min-height:25px;padding:3px 8px;border:1px solid #c5a66a;border-radius:3px;background:#fff2cf;color:#68461c;font:bold 10px Verdana,Arial,sans-serif;cursor:pointer}
+            #${APP.settingsId} .af-settings-disclosure:hover{background:#f6dfa6}
+            #${APP.settingsId} .af-settings-disclosure:focus-visible{outline:2px solid #785525;outline-offset:2px}
             #${APP.settingsId} .af-settings-timer{display:inline-flex;align-items:center;justify-content:center;min-width:112px;height:25px;padding:3px 7px;border:1px solid #c5a66a;border-radius:3px;background:#f3dfae;color:#77552a;font:bold 9px Verdana,Arial,sans-serif;white-space:nowrap}
             #${APP.settingsId} .af-settings-toggle{min-width:74px;height:27px;padding:3px 10px;border:1px solid #4f120f;border-radius:3px;background:linear-gradient(#b33a34,#8f2420 55%,#681611);box-shadow:inset 0 1px #ffffff59,0 1px 3px #0005;color:#fff;font:bold 11px Verdana,Arial,sans-serif;text-shadow:1px 1px #000;cursor:pointer}
             #${APP.settingsId} .af-settings-toggle.af-ligado{background:linear-gradient(#5f9f3d,#3f7c27 55%,#28551a)}
             #${APP.settingsId} .af-settings-toggle.af-verificacao{background:linear-gradient(#d99a2b,#a86412 55%,#754006)}
             #${APP.settingsId} .af-settings-toggle:hover,#${APP.settingsId} .af-settings-toggle:focus-visible{filter:brightness(1.15)}
-            #${APP.settingsId} .af-models-wrap{padding:8px}
+            #${APP.settingsId} .af-models-wrap{padding:8px;border-top:1px solid #d3b97d}
+            #${APP.settingsId} [data-role="settings-content"][hidden]{display:none}
             #${APP.settingsId} .af-section-title{display:flex;align-items:center;gap:8px;margin:0 0 6px;color:#75501f;font-weight:bold;letter-spacing:1.2px}
             #${APP.settingsId} .af-section-title::after{content:'';height:1px;flex:1;background:#b99658}
             #${APP.settingsId} .af-model-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
@@ -760,11 +768,12 @@
                     <span>Auto Farm — Definições <small>v${APP.version}</small></span>
                     <span class="af-settings-actions">
                         <small data-role="saved">Guardado automaticamente</small>
+                        <button class="af-settings-disclosure" type="button" data-role="settings-disclosure" aria-controls="${APP.settingsId}-content" aria-expanded="true">Recolher</button>
                         <span class="af-settings-timer" data-role="settings-timer">A iniciar…</span>
                         <button id="${APP.settingsToggleId}" class="af-settings-toggle" type="button">Ligar</button>
                     </span>
                 </header>
-                <div class="af-models-wrap">
+                <div class="af-models-wrap" id="${APP.settingsId}-content" data-role="settings-content">
                     <div class="af-mode-settings">
                         <label>
                             Modo de farm
@@ -878,14 +887,28 @@
                 if (isEnabled()) disable();
                 else enable(false);
             });
+            panel.querySelector('[data-role="settings-disclosure"]')?.addEventListener('click', event => {
+                const collapsed = event.currentTarget.getAttribute('aria-expanded') === 'true';
+                renderSettingsDisclosure(collapsed);
+                try {
+                    localStorage.setItem(keys.settingsCollapsed, collapsed ? '1' : '0');
+                } catch (_) {
+                    // O painel continua a poder ser recolhido sem guardar a preferência.
+                }
+            });
         }
 
+        state.settingsPanel = panel;
+        try {
+            renderSettingsDisclosure(localStorage.getItem(keys.settingsCollapsed) === '1');
+        } catch (_) {
+            // Por omissão, as definições aparecem expandidas.
+        }
         // O content_value pode ser uma célula: os painéis ficam dentro dela, acima do jogo.
         const content = document.getElementById('content_value') ||
             document.getElementById('contentContainer') || document.body;
         content.prepend(state.panel, panel);
 
-        state.settingsPanel = panel;
         renderSettingsUi();
         if (state.captchaPaused) {
             setSpyStatus('Verificação — em pausa');
@@ -893,6 +916,20 @@
         } else {
             loadGroupsIntoPanel();
         }
+    }
+
+    function renderSettingsDisclosure(collapsed) {
+        const panel = state.settingsPanel;
+        const button = panel?.querySelector('[data-role="settings-disclosure"]');
+        const content = panel?.querySelector('[data-role="settings-content"]');
+        if (!button || !content) return;
+
+        if (collapsed && content.contains(document.activeElement)) button.focus();
+        content.hidden = collapsed;
+        const saved = panel.querySelector('[data-role="saved"]');
+        if (saved) saved.hidden = collapsed;
+        button.textContent = collapsed ? 'Expandir' : 'Recolher';
+        button.setAttribute('aria-expanded', String(!collapsed));
     }
 
     function modelCard(modelKey, letter) {
