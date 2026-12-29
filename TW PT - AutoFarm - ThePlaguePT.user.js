@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW PT - AutoFarm - ThePlaguePT
 // @namespace    theplaguept.tw.autofarm
-// @version      1.6.4
+// @version      1.6.5
 // @description  AutoFarm pelo Assistente de Saque ou pela Praça de Reuniões, cruzando mapa e relatórios.
 // @author       ThePlaguePT
 // @icon         https://i.imgur.com/JXzrSKy.jpeg
@@ -27,7 +27,7 @@
     const APP = Object.freeze({
         name: 'TW PT - AutoFarm - ThePlaguePT',
         shortName: 'TW PT - AutoFarm',
-        version: '1.6.4',
+        version: '1.6.5',
         id: 'twPtAutoFarm',
         buttonId: 'auto-farm-a-toggle',
         toolbarId: 'tp-theplaguept-script-bar',
@@ -999,8 +999,8 @@
                     </div>
                     <div class="af-filter-row" data-filter="sameVillage">
                         <span class="af-filter-label" title="Limite simultâneo; envia no máximo um novo ataque por alvo em cada ronda"><span aria-hidden="true">↻</span>Ataques/alvo</span>
-                        <input type="checkbox" data-setting="${base}.sameVillage.enabled" aria-label="Permitir vários ataques do Modelo ${letter} à mesma aldeia">
-                        <input type="number" min="2" max="50" step="1" data-setting="${base}.sameVillage.max" aria-label="Máximo de ataques do Modelo ${letter} simultaneamente em curso para a mesma aldeia">
+                        <input type="checkbox" data-setting="${base}.sameVillage.enabled" aria-label="Limitar ataques em curso para a mesma aldeia no Modelo ${letter}">
+                        <input type="number" min="1" max="50" step="1" data-setting="${base}.sameVillage.max" aria-label="Máximo de ataques simultaneamente em curso para a mesma aldeia no Modelo ${letter}">
                     </div>
                     <div class="af-subtitle">Tipo de saque</div>
                     <div class="af-loot-types">
@@ -4817,7 +4817,7 @@
 
     function getSameVillageLimit(config) {
         return config?.sameVillage?.enabled
-            ? integerValue(config.sameVillage.max, 2, 2, 50)
+            ? integerValue(config.sameVillage.max, 2, 1, 50)
             : 1;
     }
 
@@ -5559,7 +5559,7 @@
                 },
                 sameVillage: {
                     enabled: booleanValue(model.sameVillage?.enabled, fallback.sameVillage.enabled),
-                    max: integerValue(model.sameVillage?.max, fallback.sameVillage.max, 2, 50),
+                    max: integerValue(model.sameVillage?.max, fallback.sameVillage.max, 1, 50),
                 },
                 loot: {
                     full: booleanValue(model.loot?.full, fallback.loot.full),
