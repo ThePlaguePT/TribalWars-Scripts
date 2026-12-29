@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW PT - AutoFarm - ThePlaguePT
 // @namespace    theplaguept.tw.autofarm
-// @version      1.6.3
+// @version      1.6.4
 // @description  AutoFarm pelo Assistente de Saque ou pela Praça de Reuniões, cruzando mapa e relatórios.
 // @author       ThePlaguePT
 // @icon         https://i.imgur.com/JXzrSKy.jpeg
@@ -27,7 +27,7 @@
     const APP = Object.freeze({
         name: 'TW PT - AutoFarm - ThePlaguePT',
         shortName: 'TW PT - AutoFarm',
-        version: '1.6.3',
+        version: '1.6.4',
         id: 'twPtAutoFarm',
         buttonId: 'auto-farm-a-toggle',
         toolbarId: 'tp-theplaguept-script-bar',
@@ -2226,7 +2226,8 @@
                 if (assistant) leaveVillage = exhausted;
                 else finishRequested = exhausted;
                 if (!assistant) {
-                    setRallyFarmStatus(run, `Modelo ${task.model.toUpperCase()} · ${outcome.message || 'Tropas insuficientes nesta aldeia.'}`);
+                    const message = `Modelo ${task.model.toUpperCase()} · ${outcome.message || 'Tropas insuficientes nesta aldeia.'}`;
+                    setRallyFarmStatus(run, exhausted ? `${message} · ${describeRallyFarmStop(farmData, selection)}` : message);
                 }
                 nextDelay = 50;
             } else if (outcome.rateLimited) {
@@ -3143,14 +3144,15 @@
 
     function selectRallyFarmTask(targets, run) {
         const rejected = { filters: 0, limits: 0, unknownCommands: 0, refused: 0, exhausted: 0 };
-        if (!targets.length) return { task: null, rejected, sent: 0 };
+        if (!targets.length) return { task: null, rejected, sent: 0, nearestSkipped: null };
         const origin = getOriginCoordinates();
         if (!origin) throw new Error('Não foi possível ler as coordenadas da aldeia de origem.');
         const activeAttacks = readActiveAttacks();
         const sourceId = getVillageId();
         const activeCounts = getActiveAttackCounts(activeAttacks.filter(attack => attack.sourceId === sourceId));
-        const models = Object.entries(state.settings.models);
+        const models = Object.entries(state.settings.models).filter(([, config]) => farmModelIsConfigured(config));
         let sent = 0;
+        let nearestSkipped = null;
         const candidates = targets.map(target => ({
             target,
             distance: Math.hypot(target.x - origin.x, target.y - origin.y),
@@ -3164,12 +3166,18 @@
             }
             if (state.skippedTargets.has(target.key)) {
                 rejected.refused += 1;
+                nearestSkipped ??= { target, reason: 'recusada pelo jogo' };
                 continue;
             }
             let reason = 'filters';
+            let filterReason = null;
             let targetActiveCount;
             for (const [model, config] of models) {
-                if (!farmModelMatchesTarget(config, target, distance)) continue;
+                const blockedByFilter = getRallyFarmFilterReason(config, target, distance);
+                if (blockedByFilter) {
+                    filterReason ??= `modelo ${model.toUpperCase()}, ${blockedByFilter}`;
+                    continue;
+                }
                 if (run.round.exhaustedModels.includes(model)) {
                     if (reason === 'filters') reason = 'exhausted';
                     continue;
@@ -3189,18 +3197,36 @@
                         continue;
                     }
                 }
-                return { task: { model, target, distance }, rejected, sent };
+                return { task: { model, target, distance }, rejected, sent, nearestSkipped };
             }
             rejected[reason] += 1;
+            nearestSkipped ??= {
+                target,
+                reason: {
+                    filters: filterReason || 'sem modelo ativo com tropas configuradas',
+                    limits: 'limite de ataques atingido',
+                    unknownCommands: 'contagem de ataques indisponível',
+                    exhausted: 'tropas insuficientes para o modelo',
+                }[reason],
+            };
         }
-        return { task: null, rejected, sent };
+        return { task: null, rejected, sent, nearestSkipped };
     }
 
     function farmModelMatchesTarget(config, target, distance) {
-        if (!farmModelIsConfigured(config) || !target.color || !config.reports[target.color]) return false;
-        if (config.distance.enabled && distance > config.distance.max) return false;
-        if (config.wall.enabled && (!Number.isFinite(target.wall) || target.wall > config.wall.max)) return false;
-        return matchesFarmLoot(config.loot, target);
+        return farmModelIsConfigured(config) && !getRallyFarmFilterReason(config, target, distance);
+    }
+
+    function getRallyFarmFilterReason(config, target, distance) {
+        if (!target.color) return 'cor do relatório desconhecida';
+        if (!config.reports[target.color]) return 'cor do relatório desativada';
+        if (config.distance.enabled && distance > config.distance.max) return 'fora da distância configurada';
+        if (config.wall.enabled && !Number.isFinite(target.wall)) return 'nível da muralha desconhecido';
+        if (config.wall.enabled && target.wall > config.wall.max) return 'muralha acima do máximo';
+        if (matchesFarmLoot(config.loot, target)) return null;
+        if (target.lootType === 'full') return 'saque total desativado';
+        if (target.lootType === 'partial' || target.lootType === 'scouting') return 'saque parcial desativado';
+        return 'tipo de saque desconhecido';
     }
 
     function matchesFarmLoot(loot, target, assistant = false) {
@@ -3212,10 +3238,30 @@
         return assistant ? loot.full || loot.partial : loot.full && loot.partial;
     }
 
-    function describeRallyFarmStop(data, { rejected, sent }) {
+    function describeRallyFarmStop(data, { rejected, sent, nearestSkipped }) {
         const parts = [`${data.targets.length} bárbaras com relatório`, `${sent} envios`];
-        if (Object.values(state.settings.models).some(model => model.enabled && model.reports.blue)) {
-            parts.push(`${data.targets.filter(target => target.color === 'blue').length} com relatório azul`);
+        if (nearestSkipped) {
+            const { target, reason } = nearestSkipped;
+            parts.push(`Ignorada mais próxima com relatório: ${target.x}|${target.y} (${reason})`);
+        }
+        const origin = getOriginCoordinates();
+        if (origin && data.villages.length > data.targets.length) {
+            const matched = new Set(data.targets.map(target => String(target.id)));
+            let nearest = null;
+            let nearestDistance = Infinity;
+            for (const village of data.villages) {
+                if (matched.has(String(village.id))) continue;
+                const distance = Math.hypot(village.x - origin.x, village.y - origin.y);
+                if (distance > 0 && distance < nearestDistance) {
+                    nearest = village;
+                    nearestDistance = distance;
+                }
+            }
+            if (nearest) {
+                const unreadable = data.unresolvedIds.some(id => String(id) === String(nearest.id));
+                const reason = unreadable ? 'relatório indisponível' : 'nenhum relatório recente identificado';
+                parts.push(`${nearest.x}|${nearest.y} (${reason})`);
+            }
         }
         if (rejected.filters) parts.push(`${rejected.filters} excluídas pelos filtros`);
         if (rejected.limits) parts.push(`${rejected.limits} no limite de ataques`);
@@ -3385,7 +3431,7 @@
         const barbarians = new Map(villages.map(village => [
             `${village.x}|${village.y}`, village,
         ]));
-        const cacheKey = `${keys.run}.reportDetails.v3.${playerId}`;
+        const cacheKey = `${keys.run}.reportDetails.v4.${playerId}`;
         const cache = readFarmReportDetailsCache(cacheKey);
         const targets = new Map();
         const unreadableTargets = new Set();
@@ -3469,7 +3515,6 @@
         const reports = new Map();
         const visitedPages = new Set();
         const pending = [firstUrl];
-        let usedFolder = false;
         let limited = false;
         for (let pageIndex = 0; pageIndex < APP.reportPageLimit && pending.length && automationCanRun(); pageIndex += 1) {
             const url = pending.shift();
@@ -3505,7 +3550,6 @@
             const pageKey = reportPageKey(currentUrl);
             if (visitedPages.has(pageKey)) continue;
             visitedPages.add(pageKey);
-            if (folderKey) usedFolder = true;
 
             for (const link of content.querySelectorAll('a[href*="view="]')) {
                 const detailUrl = getFarmReportUrl(link, currentUrl);
@@ -3546,8 +3590,8 @@
             }
         }
         const entries = Array.from(reports.values());
-        // As duas listas podem conter relatórios das mesmas aldeias em posições diferentes.
-        if (usedFolder) entries.sort((a, b) => {
+        // A primeira ocorrência validada de cada aldeia tem de ser a mais recente.
+        entries.sort((a, b) => {
             const first = BigInt(a.id);
             const second = BigInt(b.id);
             return first < second ? 1 : first > second ? -1 : 0;
@@ -3650,10 +3694,12 @@
 
         const results = doc.querySelector('#attack_results,#attack_loot,#attack_haul,#attack_spoils');
         const troops = readFarmReportAttackerTroops(attacker, doc.querySelector('#attack_info_att_units'));
-        const reportedColor = readFarmReportColor(content);
+        const explicitColor = normalizeReportColor(content?.getAttribute('data-report-color'));
+        const reportedColor = explicitColor || readFarmReportColor(content);
         return {
             ...coords,
             villageId,
+            explicitColor,
             reportedColor,
             color: troops.scoutOnly
                 ? (inferFarmReportColor(troops) || mapScoutingReportColor(reportedColor))
@@ -3728,10 +3774,10 @@
 
     function resolveFarmReportColor(listColor, detail) {
         if (isScoutingReportColor(listColor) || listColor === 'red' || listColor === 'redYellow') return listColor;
+        if (isScoutingReportColor(detail.explicitColor)) return detail.explicitColor;
+        if (detail.lootType !== 'scouting') return listColor || detail.color;
         if (isScoutingReportColor(detail.reportedColor) || detail.reportedColor === 'red') return detail.reportedColor;
-        return detail.lootType === 'scouting'
-            ? detail.color || mapScoutingReportColor(listColor)
-            : listColor || detail.color;
+        return detail.color || mapScoutingReportColor(listColor);
     }
 
     function readFarmReportAttackerTroops(attacker, unitTable) {
@@ -3774,21 +3820,92 @@
         return color;
     }
 
-    function readFarmReportLoot(root) {
+    function readFarmReportLoot(root, assistant = false) {
         for (const icon of root?.querySelectorAll('img[src*="max_loot/"]') || []) {
             const match = icon.getAttribute('src').match(/max_loot\/(0|1)(?:\.|$)/i);
             if (match) return match[1] === '1' ? 'full' : 'partial';
         }
-        for (const row of root?.querySelectorAll('tr') || []) {
-            const first = row.cells[0]?.textContent;
-            if (!/^(?:(?:recursos|bens) (?:saqueados|pilhados)|despojos|saque|pilhagem|booty|haul|beute|butin)\b/.test(normalizeText(first))) continue;
-            for (const cell of Array.from(row.cells).slice(1)) {
-                const match = cell.textContent.match(/(\d[\d.\u00a0\u202f ]*)\s*(?:\/|\bde\b|\bof\b)\s*(\d[\d.\u00a0\u202f ]*)/i);
-                if (!match) continue;
-                const [amount, capacity] = match.slice(1).map(value => Number(value.replace(/[.\s]/g, '')));
-                if (capacity > 0 && amount <= capacity) return amount === capacity ? 'full' : 'partial';
+        const amounts = new Set();
+        const capacities = new Set();
+        const rows = Array.from(root?.querySelectorAll('tr') || []);
+        if (!assistant && root?.tagName === 'TR') {
+            const marked = readFarmLootDescription(root);
+            if (marked) return marked;
+            rows.unshift(root);
+        }
+        for (const row of rows) {
+            const [heading, ...cells] = Array.from(row.cells);
+            const label = normalizeText(heading?.textContent);
+            const texts = cells.map(cell => cell.textContent.trim()).filter(Boolean);
+            if (!assistant && /^(?:capacidade (?:de saque|de pilhagem|de carga|de transporte)|(?:loot|haul|carry|carrying) capacity)\b/.test(label)) {
+                const capacity = texts.length === 1 ? readFarmLootInteger(texts[0]) : null;
+                if (capacity > 0) capacities.add(capacity);
+                continue;
+            }
+            if (!/^(?:(?:recursos|bens) (?:saqueados|pilhados)|despojos|saque|pilhagem|booty|haul|beute|butin)\b/.test(label)) continue;
+            const ratio = texts.map(readFarmLootRatio).find(Boolean);
+            if (ratio) return ratio;
+            if (assistant) continue;
+
+            const marked = readFarmLootDescription(row);
+            const combined = readFarmLootRatio(texts.join(' '));
+            const annotated = [...row.querySelectorAll('[title],[data-loot],[data-haul]')].flatMap(element => (
+                ['title', 'data-loot', 'data-haul'].map(name => readFarmLootRatio(element.getAttribute(name) || ''))
+            )).find(Boolean);
+            if (marked || combined || annotated) return marked || combined || annotated;
+
+            const amount = readFarmLootResources(row) ?? (texts.length === 1 ? readFarmLootInteger(texts[0]) : null);
+            if (amount !== null) amounts.add(amount);
+        }
+        if (amounts.size === 1 && capacities.size === 1) {
+            const [amount] = amounts;
+            const [capacity] = capacities;
+            if (amount <= capacity) return amount === capacity ? 'full' : 'partial';
+        }
+        return null;
+    }
+
+    function readFarmLootRatio(value) {
+        const match = value.match(/(\d[\d.\u00a0\u202f ]*)\s*(?:\/|\bde\b|\bof\b)\s*(\d[\d.\u00a0\u202f ]*)/i);
+        if (!match) return null;
+        const [amount, capacity] = match.slice(1).map(number => Number(number.replace(/[.\s]/g, '')));
+        return capacity > 0 && amount <= capacity ? (amount === capacity ? 'full' : 'partial') : null;
+    }
+
+    function readFarmLootInteger(value) {
+        const number = value?.trim() || '';
+        return /^(?:\d+|\d{1,3}(?:[.\u00a0\u202f ]\d{3})+)$/.test(number)
+            ? Number(number.replace(/[.\s]/g, '')) : null;
+    }
+
+    function readFarmLootResources(row) {
+        const amounts = [];
+        for (const resource of ['wood', 'stone', 'iron']) {
+            const marker = row.querySelector(`.icon.header.${resource},.res.${resource},img[src*="/${resource}."]`);
+            const ownAmount = readFarmLootInteger(marker?.textContent);
+            const nextAmount = marker?.nextSibling?.nodeType === 3 ? readFarmLootInteger(marker.nextSibling.textContent) : null;
+            const amount = ownAmount ?? nextAmount ?? readFarmLootInteger(marker?.parentElement?.textContent);
+            if (amount === null) return null;
+            amounts.push(amount);
+        }
+        return amounts.reduce((total, amount) => total + amount, 0);
+    }
+
+    function readFarmLootDescription(root, assistant = false) {
+        const fields = ['title', 'alt', 'data-loot', 'data-loot-type', 'data-haul'];
+        const marked = [root, ...root.querySelectorAll(fields.map(name => `[${name}]`).join(','))];
+        if (!assistant) {
+            for (const element of marked) {
+                const type = normalizeText(element.getAttribute('data-loot-type'));
+                if (/^(?:full|total|completo)$/.test(type)) return 'full';
+                if (/^(?:partial|parcial)$/.test(type)) return 'partial';
             }
         }
+        const description = normalizeText(marked
+            .flatMap(element => fields.map(name => element.getAttribute(name)))
+            .filter(Boolean).join(' '));
+        if (/(?:saque|pilhagem) (?:total|complet)|(?:full|complete) (?:loot|haul|plunder)|(?:loot|haul|plunder) full/.test(description)) return 'full';
+        if (/(?:saque|pilhagem) parcial|partial (?:loot|haul|plunder)|(?:loot|haul|plunder) partial/.test(description)) return 'partial';
         return null;
     }
 
@@ -3908,15 +4025,7 @@
     }
 
     function readAssistantLootType(row) {
-        const iconType = readFarmReportLoot(row);
-        if (iconType) return iconType;
-        const fields = ['title', 'alt', 'data-loot', 'data-loot-type', 'data-haul'];
-        const description = normalizeText([row, ...row.querySelectorAll(fields.map(name => `[${name}]`).join(','))]
-            .flatMap(element => fields.map(name => element.getAttribute(name)))
-            .filter(Boolean).join(' '));
-        if (/(?:saque|pilhagem) (?:total|complet)|(?:full|complete) (?:loot|haul|plunder)|(?:loot|haul|plunder) full/.test(description)) return 'full';
-        if (/(?:saque|pilhagem) parcial|partial (?:loot|haul|plunder)|(?:loot|haul|plunder) partial/.test(description)) return 'partial';
-        return null;
+        return readFarmReportLoot(row, true) || readFarmLootDescription(row, true);
     }
 
     function readAssistantWall(row) {
