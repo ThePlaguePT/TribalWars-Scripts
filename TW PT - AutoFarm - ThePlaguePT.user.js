@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW PT - AutoFarm - ThePlaguePT
 // @namespace    theplaguept.tw.autofarm
-// @version      1.7.2
+// @version      1.7.3
 // @description  AutoFarm pelo Assistente de Saque ou pela Praça de Reuniões, cruzando mapa e relatórios.
 // @author       ThePlaguePT
 // @icon         https://i.imgur.com/JXzrSKy.jpeg
@@ -27,7 +27,7 @@
     const APP = Object.freeze({
         name: 'TW PT - AutoFarm - ThePlaguePT',
         shortName: 'TW PT - AutoFarm',
-        version: '1.7.2',
+        version: '1.7.3',
         id: 'twPtAutoFarm',
         buttonId: 'auto-farm-a-toggle',
         toolbarId: 'tp-theplaguept-script-bar',
@@ -55,7 +55,9 @@
         spyHistoryMs: 365 * 24 * 60 * 60 * 1000,
         reportPageLimit: 20,
         reportScanLimit: 1000,
-        reportDetailsCacheLimit: 1500,
+        mapReportPageLimit: 40,
+        mapReportScanLimit: 2000,
+        reportDetailsCacheLimit: 2200,
         wallReportWaitMs: 24 * 60 * 60 * 1000,
         wallReportRefreshMs: 15000,
     });
@@ -2279,13 +2281,13 @@
             }
 
             if (!assistant) {
-                setRallyFarmStatus(run, `Modelo ${task.model.toUpperCase()} · a preparar ataque para ${task.target.x}|${task.target.y}.`);
+                setRallyFarmStatus(run, describeRallyFarmSend(farmData, selection, 'a preparar ataque'));
             }
             const outcome = assistant ? await sendAssistantTask(task, run) : await sendFarmTask(task);
             if (generation !== state.farmGeneration || !automationCanRun()) return;
             if (outcome.sent) {
                 if (!assistant) {
-                    setRallyFarmStatus(run, `Modelo ${task.model.toUpperCase()} · ataque para ${task.target.x}|${task.target.y} confirmado.`);
+                    setRallyFarmStatus(run, describeRallyFarmSend(farmData, selection, 'ataque confirmado'));
                 }
                 nextDelay = randomizedAttackDelay();
             } else if (outcome.noTroops) {
@@ -2638,7 +2640,7 @@
             if (!canContinue()) return;
             const wallReports = await getWallReports(run, data.villages, jobs);
             if (!canContinue()) return;
-            const candidates = new Map(data.targets.map(target => [String(target.id), { village: target, report: target }]));
+            const reportsByVillage = new Map(data.targets.map(target => [String(target.id), target]));
             const mapVillages = new Map(data.villages.map(village => [String(village.id), village]));
             let removedJobs = false;
             for (const [id, job] of Object.entries(jobs)) {
@@ -2646,22 +2648,20 @@
                 if (!village || village.x !== job.x || village.y !== job.y) {
                     delete jobs[id];
                     removedJobs = true;
-                } else if (job.stage !== 'done' && !candidates.has(id)) {
-                    candidates.set(id, { village });
                 }
             }
             if (removedJobs) saveWallJobs(jobs);
-            const byDistance = Array.from(candidates.values(), item => ({
-                ...item, distance: Math.hypot(item.village.x - origin.x, item.village.y - origin.y),
-            })).sort((a, b) => a.distance - b.distance || a.village.id - b.village.id);
             let homeUnits = null;
             let observed = '';
             let waiting = '';
             const missingTroops = new Set();
-            for (const { village, report, distance } of byDistance) {
+            for (const village of data.villages) {
+                const { distance } = village;
                 if (!distance) continue;
                 const id = String(village.id);
                 const job = jobs[id];
+                const report = reportsByVillage.get(id);
+                if (!report && (!job || job.stage === 'done')) continue;
                 const coordinates = `${village.x}|${village.y}`;
                 const relevantReport = job && job.stage !== 'done' ? wallReports.get(id) : report;
                 const action = selectWallAction(relevantReport, job, Date.now());
@@ -2990,10 +2990,9 @@
             const fields = line.split(',');
             if (fields.length < 5 || fields[4] !== ownerId) return;
             const id = Number(fields[0]);
-            const x = Number(fields[2]);
-            const y = Number(fields[3]);
-            if (Number.isInteger(id) && id > 0 && Number.isFinite(x) && Number.isFinite(y)) {
-                villages.push({ id, x, y });
+            const coordinates = parseMapCoordinates(fields[2], fields[3]);
+            if (Number.isSafeInteger(id) && id > 0 && coordinates) {
+                villages.push({ id, ...coordinates });
             }
         });
         return villages;
@@ -3466,7 +3465,7 @@
     }
 
     function farmTargetCacheKey(run) {
-        return `${run.sessionId}:${run.round.number}:${run.round.groupId}:${run.round.mode}`;
+        return `${run.sessionId}:${run.round.number}:${run.round.groupId}:${run.round.mode}:${getVillageId()}`;
     }
 
     async function getRoundMapFarmData(run) {
@@ -3483,11 +3482,19 @@
     }
 
     async function loadMapFarmData(run) {
-        const villages = await fetchBarbarianVillages();
+        const origin = getOriginCoordinates();
+        if (!origin) throw new Error('Não foi possível ler as coordenadas da aldeia de origem.');
+        const villages = (await fetchBarbarianVillages()).map(village => ({
+            ...village,
+            distance: Math.hypot(village.x - origin.x, village.y - origin.y),
+        })).sort(compareFarmDistance);
         if (!automationCanRun()) throw new Error('A leitura do mapa foi interrompida.');
         if (!villages.length) return { villages, targets: [], scanned: 0, limited: false, unresolvedIds: [] };
         const { targets, scanned, limited, unresolvedIds } = await loadRoundReportTargets(farmTargetCacheKey(run), villages);
-        return { villages, targets: matchMapFarmReports(villages, targets), scanned, limited, unresolvedIds };
+        const matched = matchMapFarmReports(villages, targets);
+        const matchedIds = new Set(matched.map(target => target.id));
+        const nearestWithoutReport = villages.find(village => village.distance > 0 && !matchedIds.has(village.id));
+        return { villages, targets: matched, scanned, limited, unresolvedIds, nearestWithoutReport };
     }
 
     function matchMapFarmReports(villages, reports) {
@@ -3527,8 +3534,6 @@
     function selectRallyFarmTask(targets, run) {
         const rejected = { filters: 0, limits: 0, unknownCommands: 0, refused: 0, exhausted: 0 };
         if (!targets.length) return { task: null, rejected, sent: 0, nearestSkipped: null };
-        const origin = getOriginCoordinates();
-        if (!origin) throw new Error('Não foi possível ler as coordenadas da aldeia de origem.');
         const activeAttacks = readActiveAttacks();
         const sourceId = getVillageId();
         const activeCounts = getActiveAttackCounts(activeAttacks.filter(attack => attack.sourceId === sourceId));
@@ -3539,22 +3544,22 @@
         };
         let sent = 0;
         let nearestSkipped = null;
-        const candidates = targets.map(target => ({
-            target,
-            distance: Math.hypot(target.x - origin.x, target.y - origin.y),
-        })).sort((first, second) => first.distance - second.distance || first.target.id - second.target.id);
         const wallJobs = state.settings.wallBreaker?.enabled ? readWallJobs() : null;
 
-        for (const { target, distance } of candidates) {
+        for (const target of targets) {
+            const { distance } = target;
             if (!target.barbarian || distance === 0) continue;
-            if (wallJobs && wallBreakerReservesTarget(target, wallJobs)) continue;
+            if (wallJobs && wallBreakerReservesTarget(target, wallJobs)) {
+                nearestSkipped ??= { target, distance, reason: 'reservada para Partir Muralhas' };
+                continue;
+            }
             if (run.round.targets[target.key]) {
                 sent += 1;
                 continue;
             }
             if (state.skippedTargets.has(target.key)) {
                 rejected.refused += 1;
-                nearestSkipped ??= { target, reason: 'recusada pelo jogo' };
+                nearestSkipped ??= { target, distance, reason: 'recusada pelo jogo' };
                 continue;
             }
             let reason = 'filters';
@@ -3591,6 +3596,7 @@
             rejected[reason] += 1;
             nearestSkipped ??= {
                 target,
+                distance,
                 reason: {
                     filters: filterReasons.join(' / ') || 'sem modelo ativo com tropas configuradas',
                     limits: 'limite de ataques atingido',
@@ -3635,30 +3641,43 @@
         return assistant ? loot.full || loot.partial : loot.full && loot.partial;
     }
 
+    function compareFarmDistance(first, second) {
+        return first.distance - second.distance || Number(first.id) - Number(second.id) || 0;
+    }
+
+    function describeRallyFarmSend(data, { task, nearestSkipped }, action) {
+        const { target, model, distance } = task;
+        const text = `Modelo ${model.toUpperCase()} · ${action} para ${target.x}|${target.y} (${formatFarmDistance(distance)})`;
+        const withoutReport = data.nearestWithoutReport;
+        if (withoutReport && withoutReport.distance < distance &&
+            (!nearestSkipped || withoutReport.distance < nearestSkipped.distance)) {
+            return `${text} · ${withoutReport.x}|${withoutReport.y} ${describeMissingMapReport(data, withoutReport)}.`;
+        }
+        if (nearestSkipped && nearestSkipped.distance < distance) {
+            const { target: skipped, reason } = nearestSkipped;
+            return `${text} · ${skipped.x}|${skipped.y} ignorada (${reason}).`;
+        }
+        return `${text}.`;
+    }
+
+    function formatFarmDistance(distance) {
+        return `${distance.toLocaleString('pt-PT', { maximumFractionDigits: 2 })} campos`;
+    }
+
+    function describeMissingMapReport(data, village) {
+        if (data.unresolvedIds.some(id => String(id) === String(village.id))) return 'com relatório indisponível';
+        return data.limited ? 'sem relatório no intervalo consultado' : 'sem relatório recente identificado';
+    }
+
     function describeRallyFarmStop(data, { rejected, sent, nearestSkipped }) {
         const parts = [`${data.targets.length} bárbaras com relatório`, `${sent} envios`];
         if (nearestSkipped) {
             const { target, reason } = nearestSkipped;
             parts.push(`Ignorada mais próxima com relatório: ${target.x}|${target.y} (${reason})`);
         }
-        const origin = getOriginCoordinates();
-        if (origin && data.villages.length > data.targets.length) {
-            const matched = new Set(data.targets.map(target => String(target.id)));
-            let nearest = null;
-            let nearestDistance = Infinity;
-            for (const village of data.villages) {
-                if (matched.has(String(village.id))) continue;
-                const distance = Math.hypot(village.x - origin.x, village.y - origin.y);
-                if (distance > 0 && distance < nearestDistance) {
-                    nearest = village;
-                    nearestDistance = distance;
-                }
-            }
-            if (nearest) {
-                const unreadable = data.unresolvedIds.some(id => String(id) === String(nearest.id));
-                const reason = unreadable ? 'relatório indisponível' : 'nenhum relatório recente identificado';
-                parts.push(`${nearest.x}|${nearest.y} (${reason})`);
-            }
+        if (data.nearestWithoutReport) {
+            const village = data.nearestWithoutReport;
+            parts.push(`${village.x}|${village.y} ${describeMissingMapReport(data, village)}`);
         }
         if (rejected.filters) parts.push(`${rejected.filters} excluídas pelos filtros`);
         if (rejected.limits) parts.push(`${rejected.limits} no limite de ataques`);
@@ -3678,7 +3697,7 @@
         const sourceId = getVillageId();
         const activeCounts = getActiveAttackCounts();
         const wallJobs = state.settings.wallBreaker?.enabled ? readWallJobs() : null;
-        for (const target of targets) {
+        for (const target of [...targets].sort(compareFarmDistance)) {
             if (assistantTargetWasProcessed(run, target) || target.distance === 0 || target.id === sourceId) continue;
             if (wallJobs && wallBreakerReservesTarget(target, wallJobs)) continue;
             for (const [model, config] of Object.entries(state.settings.models)) {
@@ -3862,17 +3881,24 @@
         const sitter = new URL(window.location.href).searchParams.get('t');
         if (sitter) url.searchParams.set('t', sitter);
 
-        const { reports, limited } = await loadRecentAttackReportList(url);
+        const { reports, limited } = await loadRecentAttackReportList(url, !wallJobs);
         const scanned = reports.length;
         if (!scanned) return wallJobs ? new Map() : { targets: [], scanned, limited, unresolvedIds: [] };
         const barbariansById = new Map(villages.map(village => [String(village.id), village]));
         const barbarians = new Map(villages.map(village => [
             `${village.x}|${village.y}`, village,
         ]));
+        if (!wallJobs) {
+            reports.sort((first, second) => {
+                const firstDistance = barbarians.get(first.targetHint)?.distance ?? Infinity;
+                const secondDistance = barbarians.get(second.targetHint)?.distance ?? Infinity;
+                return firstDistance - secondDistance || compareFarmReportRecency(first, second);
+            });
+        }
         const cacheKey = `${keys.run}.reportDetails.v8.${playerId}`;
         const cache = readFarmReportDetailsCache(cacheKey);
         const targets = new Map();
-        const unreadableTargets = new Set();
+        const unreadableTargets = new Map();
         let cacheChanged = false;
         let lastDetailError = null;
         let detailFailures = 0;
@@ -3885,9 +3911,12 @@
                 if (report.targetHint && wallJobs.has(report.targetHint)) {
                     if (!wallReportMatchesBaseline(report.id, wallJobs.get(report.targetHint))) continue;
                 } else if (!Array.from(wallJobs.values()).some(job => wallReportMatchesBaseline(report.id, job))) continue;
-            } else if (report.targetHint && (
-                !barbarians.has(report.targetHint) || targets.has(report.targetHint) || unreadableTargets.has(report.targetHint)
-            )) continue;
+            } else if (report.targetHint && !isScoutingReportColor(report.color)) {
+                const known = targets.get(report.targetHint)?.reportId;
+                const unreadable = unreadableTargets.get(report.targetHint);
+                if ((known && !isNewerWallReport(report.id, known)) ||
+                    (unreadable && !isNewerWallReport(report.id, unreadable))) continue;
+            }
 
             let detail = cache.get(report.id);
             if (detail === undefined) {
@@ -3904,7 +3933,10 @@
                     if (state.captchaPaused || !automationCanRun() || isCommandRateLimitMessage(message) || /\(429\)/.test(message)) throw error;
                     lastDetailError = error;
                     detailFailures += 1;
-                    if (!wallJobs && report.targetHint) unreadableTargets.add(report.targetHint);
+                    if (!wallJobs && barbarians.has(report.targetHint)) {
+                        const previous = unreadableTargets.get(report.targetHint);
+                        if (!previous || isNewerWallReport(report.id, previous)) unreadableTargets.set(report.targetHint, report.id);
+                    }
                     continue;
                 }
                 cache.set(report.id, detail);
@@ -3915,7 +3947,7 @@
             const village = barbariansById.get(detail.villageId);
             if (!village || (Number.isInteger(detail.x) && (detail.x !== village.x || detail.y !== village.y))) continue;
             const coord = `${village.x}|${village.y}`;
-            if (!wallJobs && (targets.has(coord) || unreadableTargets.has(coord))) continue;
+            if (!wallJobs && targets.has(coord) && !isNewerWallReport(report.id, targets.get(coord).reportId)) continue;
             const target = {
                 ...village,
                 key: `coord:${coord}`,
@@ -3958,11 +3990,18 @@
             if (!validatedDetails) throw new Error('Não foi possível ler os detalhes dos relatórios recentes.');
         }
         if (wallJobs) return targets;
+        const unresolvedIds = [];
+        for (const [coord, id] of unreadableTargets) {
+            const resolved = targets.get(coord);
+            if (resolved && isNewerWallReport(resolved.reportId, id)) continue;
+            targets.delete(coord);
+            unresolvedIds.push(barbarians.get(coord).id);
+        }
         return {
             targets: Array.from(targets.values()),
             scanned,
             limited,
-            unresolvedIds: Array.from(unreadableTargets, coordinate => barbarians.get(coordinate).id),
+            unresolvedIds,
         };
     }
 
@@ -3979,12 +4018,14 @@
         }
     }
 
-    async function loadRecentAttackReportList(firstUrl) {
+    async function loadRecentAttackReportList(firstUrl, mapFirst = false) {
         const reports = new Map();
         const visitedPages = new Set();
         const pending = [firstUrl];
+        const pageLimit = mapFirst ? APP.mapReportPageLimit : APP.reportPageLimit;
+        const scanLimit = mapFirst ? APP.mapReportScanLimit : APP.reportScanLimit;
         let limited = false;
-        for (let pageIndex = 0; pageIndex < APP.reportPageLimit && pending.length && automationCanRun(); pageIndex += 1) {
+        for (let pageIndex = 0; pageIndex < pageLimit && pending.length && automationCanRun(); pageIndex += 1) {
             const url = pending.shift();
             const folderKey = reportFolderKey(url);
             let currentUrl;
@@ -4025,7 +4066,7 @@
                 if (!id || !/^\d+$/.test(id)) continue;
                 const previous = reports.get(id);
                 if (!folderKey && previous?.color && previous.lootMarker && previous.targetHint) continue;
-                if (!previous && reports.size >= APP.reportScanLimit) {
+                if (!previous && reports.size >= scanLimit) {
                     limited = true;
                     break;
                 }
@@ -4058,19 +4099,21 @@
             if (limited) break;
             const next = findNextAttackReportPage(content, currentUrl, visitedPages);
             if (next) pending.push(next);
-            if (pending.length && (reports.size >= APP.reportScanLimit || pageIndex + 1 >= APP.reportPageLimit)) {
+            if (pending.length && (reports.size >= scanLimit || pageIndex + 1 >= pageLimit)) {
                 limited = true;
                 break;
             }
         }
         const entries = Array.from(reports.values());
         // A primeira ocorrência validada de cada aldeia tem de ser a mais recente.
-        entries.sort((a, b) => {
-            const first = BigInt(a.id);
-            const second = BigInt(b.id);
-            return first < second ? 1 : first > second ? -1 : 0;
-        });
+        entries.sort(compareFarmReportRecency);
         return { reports: entries, limited };
+    }
+
+    function compareFarmReportRecency(a, b) {
+        const first = BigInt(a.id);
+        const second = BigInt(b.id);
+        return first < second ? 1 : first > second ? -1 : 0;
     }
 
     function findLootAssistantReportFolder(doc, base) {
@@ -5296,15 +5339,16 @@
     function getOriginCoordinates() {
         const village = window.game_data?.village;
         if (!village) return null;
-        if (village.coord) return getCoordinates(village.coord);
-        if (Number.isFinite(Number(village.x)) && Number.isFinite(Number(village.y))) {
-            return { x: Number(village.x), y: Number(village.y) };
-        }
-        return null;
+        return parseMapCoordinates(village.x, village.y) || getCoordinates(village.coord);
+    }
+
+    function parseMapCoordinates(x, y) {
+        return /^\d{1,3}$/.test(String(x ?? '').trim()) && /^\d{1,3}$/.test(String(y ?? '').trim())
+            ? { x: Number(x), y: Number(y) } : null;
     }
 
     function getCoordinates(value) {
-        const match = String(value || '').match(/(\d{1,3})\s*[|]\s*(\d{1,3})/);
+        const match = String(value || '').match(/\b(\d{1,3})\s*[|]\s*(\d{1,3})\b/);
         return match ? { x: Number(match[1]), y: Number(match[2]) } : null;
     }
 
