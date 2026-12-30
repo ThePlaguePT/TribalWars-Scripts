@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW PT - AutoFarm - ThePlaguePT
 // @namespace    theplaguept.tw.autofarm
-// @version      1.7.5
+// @version      1.7.6
 // @description  AutoFarm pelo Assistente de Saque ou pela Praça de Reuniões, cruzando mapa e relatórios.
 // @author       ThePlaguePT
 // @icon         https://i.imgur.com/JXzrSKy.jpeg
@@ -27,7 +27,7 @@
     const APP = Object.freeze({
         name: 'TW PT - AutoFarm - ThePlaguePT',
         shortName: 'TW PT - AutoFarm',
-        version: '1.7.5',
+        version: '1.7.6',
         id: 'twPtAutoFarm',
         buttonId: 'auto-farm-a-toggle',
         toolbarId: 'tp-theplaguept-script-bar',
@@ -124,6 +124,7 @@
         farm: {
             mode: 'rally',
             groupId: '0',
+            radius: 20,
         },
         models: {
             a: defaultModel(true),
@@ -725,6 +726,7 @@
             #${APP.settingsId} .af-unit-grid img{width:16px;height:16px;object-fit:contain}
             #${APP.settingsId} .af-mode-settings{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap;margin-bottom:8px}
             #${APP.settingsId} .af-mode-settings label{display:flex;align-items:center;gap:8px;font-weight:bold}
+            #${APP.settingsId} .af-mode-settings input[data-setting="farm.radius"]{width:64px}
             #${APP.settingsId} [data-direct-only][hidden]{display:none}
             #${APP.settingsId} .af-report-dot{width:11px;height:11px;flex:0 0 11px;border-radius:50%;box-shadow:inset 0 1px #fff8,0 1px 2px #0004}
             #${APP.settingsId} .af-blue{background:#2387e8}#${APP.settingsId} .af-green{background:#58bf38}#${APP.settingsId} .af-yellow{background:#ffd21a}#${APP.settingsId} .af-red{background:#df3c2c}
@@ -805,6 +807,10 @@
                                 <option value="assistant">Assistente de Saque</option>
                                 <option value="rally">Praça de Reuniões</option>
                             </select>
+                        </label>
+                        <label title="Limite de todos os envios, medido a partir da aldeia de origem. Aplica-se também ao cerco e à espionagem.">
+                            Raio global (campos)
+                            <input type="number" min="1" max="999" step="1" data-setting="farm.radius">
                         </label>
                         <small data-role="farm-mode-status"></small>
                     </div>
@@ -2515,7 +2521,7 @@
         const job = jobs[target.id] || (Number.isInteger(target.x) && Number.isInteger(target.y) &&
             Object.values(jobs).find(entry => entry.x === target.x && entry.y === target.y));
         const coordinates = Number.isInteger(target.x) && Number.isInteger(target.y) ? target : job;
-        if (!isWithinFarmRadius(coordinates, state.settings.wallBreaker.radius)) return false;
+        if (!isWithinFarmRadius(coordinates, getEffectiveFarmRadius(state.settings.wallBreaker.radius))) return false;
         if (!job) return target.color === 'yellow';
         if (job.stage !== 'done' || job.wall !== 0) return true;
         return target.color === 'yellow' && isNewerWallReport(target.reportId, job.afterReportId);
@@ -2650,8 +2656,9 @@
             }
             const data = await getRoundMapFarmData(run);
             if (!canContinue()) return;
-            const nearbyVillages = data.villages.filter(village => village.distance > 0 && village.distance <= config.radius);
-            const wallReports = await getWallReports(run, nearbyVillages, jobs, config.radius);
+            const radius = getEffectiveFarmRadius(config.radius);
+            const nearbyVillages = data.villages.filter(village => village.distance > 0 && village.distance <= radius);
+            const wallReports = await getWallReports(run, nearbyVillages, jobs, radius);
             if (!canContinue()) return;
             const reportsByVillage = new Map(data.targets.map(target => [String(target.id), target]));
             const mapVillages = new Map(data.villages.map(village => [String(village.id), village]));
@@ -2705,7 +2712,9 @@
                 const units = scouting ? { spy: 1 } : buildWallSiegeUnits(config, homeUnits);
                 const unitSpeed = await loadWorldUnitSpeed();
                 if (!canContinue()) return;
-                const result = await sendRallyFarmAttack(village, units, sourceId, canContinue,
+                const canSend = () => canContinue() &&
+                    isWithinFarmRadius(village, getEffectiveFarmRadius(config.radius));
+                const result = await sendRallyFarmAttack(village, units, sourceId, canSend,
                     units.catapult ? { catapultBuilding: 'wall' } : undefined);
                 if (result.uncertain || result.sent) {
                     const travelMs = distance * getFarmUnitsTravelSpeed(units) * 60000 * unitSpeed;
@@ -2900,11 +2909,12 @@
         const wallJobs = state.settings.wallBreaker?.enabled ? readWallJobs() : null;
         const history = readSpyHistory();
         const attempted = initialRun.round.spy.attempted;
+        const radius = getEffectiveFarmRadius(config.radius);
         const candidates = villages.map(village => ({
             ...village,
             distance: Math.hypot(village.x - origin.x, village.y - origin.y),
         })).filter(village => (
-            village.distance <= config.radius &&
+            village.distance <= radius &&
             village.distance > 0 &&
             String(village.id) !== sourceId &&
             !reportedIds.has(String(village.id)) &&
@@ -2934,7 +2944,7 @@
             const run = ensureRunState();
             if (getActiveAttackCount('spy') >= currentConfig.maxAttacks) break;
             const target = candidates[index];
-            if (target.distance > currentConfig.radius) break;
+            if (target.distance > getEffectiveFarmRadius(currentConfig.radius)) break;
             const units = { spy: currentConfig.scoutsPerVillage, light: currentConfig.lightPerVillage };
             setSpyStatus(`${index + 1}/${candidates.length} · ${target.x}|${target.y} (${formatFarmDistance(target.distance)})`);
 
@@ -3014,7 +3024,8 @@
         const canSend = () => {
             const config = state.settings?.spy;
             return generation === state.farmGeneration && automationCanRun() && state.ownsWorker &&
-                config?.enabled && getVillageId() === sourceId && isWithinFarmRadius(target, config.radius);
+                config?.enabled && getVillageId() === sourceId &&
+                isWithinFarmRadius(target, getEffectiveFarmRadius(config.radius));
         };
         if (!canSend()) return false;
         const initialUrl = buildDirectAttackUrl(target.id, sourceId);
@@ -3562,6 +3573,10 @@
         for (const target of targets) {
             const { distance } = target;
             if (!target.barbarian || !Number.isFinite(distance) || distance <= 0) continue;
+            if (distance > getEffectiveFarmRadius()) {
+                nearestSkipped ??= { target, distance, reason: 'fora do raio global' };
+                break;
+            }
             if (wallJobs && wallBreakerReservesTarget(target, wallJobs)) {
                 nearestSkipped ??= { target, distance, reason: 'reservada para Partir Muralhas' };
                 continue;
@@ -3634,6 +3649,7 @@
     }
 
     function getRallyFarmFilterReason(config, target, distance) {
+        if (distance > getEffectiveFarmRadius()) return 'fora do raio global';
         if (!target.color) return 'cor do relatório desconhecida';
         if (!config.reports[target.color]) return 'cor do relatório desativada';
         if (config.distance.enabled && distance > config.distance.max) return 'fora da distância configurada';
@@ -3819,9 +3835,9 @@
 
     function assistantModelCanSend(model, config, target, run, activeCounts) {
         return config.enabled && !run.round.exhaustedModels.includes(model) &&
+            target.distance <= getEffectiveFarmRadius(config.distance.enabled ? config.distance.max : Infinity) &&
             (target.color ? Boolean(config.reports[target.color]) :
                 Boolean(target.pageUrl && Object.values(config.reports).some(Boolean))) &&
-            (!config.distance.enabled || target.distance <= config.distance.max) &&
             (!config.wall.enabled || (Number.isFinite(target.wall) && target.wall <= config.wall.max)) &&
             matchesFarmLoot(config.loot, target, true) &&
             modelHasCapacity(model, config, activeCounts) &&
@@ -3841,6 +3857,7 @@
                 isSameFarmRound(current, run) &&
                 currentColor === target.color &&
                 !assistantTargetWasProcessed(current, target) &&
+                isWithinFarmRadius(target, getEffectiveFarmRadius()) &&
                 !wallBreakerBlocksFarmSend({ ...target, color: currentColor, reportId: readAssistantRowReportId(target.row) }) &&
                 assistantModelCanSend(model, state.settings.models[model], {
                     ...target,
@@ -4988,7 +5005,8 @@
         const generation = state.farmGeneration;
         const canContinue = () => (
             automationCanRun() && state.ownsWorker && generation === state.farmGeneration &&
-            getVillageId() === originId && (typeof canSend !== 'function' || canSend())
+            getVillageId() === originId && isWithinFarmRadius(destination, getEffectiveFarmRadius()) &&
+            (typeof canSend !== 'function' || canSend())
         );
         const cancelled = () => ({ sent: false, cancelled: true, captcha: state.captchaPaused });
         const requestedUnits = Object.keys(UNIT_MINUTES_PER_FIELD)
@@ -5455,6 +5473,10 @@
         if (!origin || !Number.isInteger(target?.x) || !Number.isInteger(target?.y)) return false;
         const distance = Math.hypot(target.x - origin.x, target.y - origin.y);
         return distance > 0 && distance <= radius;
+    }
+
+    function getEffectiveFarmRadius(localRadius = Infinity) {
+        return Math.min(localRadius, state.settings?.farm?.radius ?? DEFAULT_SETTINGS.farm.radius);
     }
 
     function parseMapCoordinates(x, y) {
@@ -6378,6 +6400,7 @@
             },
             farm: {
                 mode: normalizeFarmMode(farmSource.mode),
+                radius: integerValue(farmSource.radius ?? DEFAULT_SETTINGS.farm.radius, DEFAULT_SETTINGS.farm.radius, 1, 999),
                 groupId: /^-?\d+$/.test(String(farmSource.groupId ?? '0'))
                     ? String(farmSource.groupId ?? '0')
                     : DEFAULT_SETTINGS.farm.groupId,
