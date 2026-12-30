@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW PT - AutoFarm - ThePlaguePT
 // @namespace    theplaguept.tw.autofarm
-// @version      1.7.3
+// @version      1.7.5
 // @description  AutoFarm pelo Assistente de Saque ou pela Praça de Reuniões, cruzando mapa e relatórios.
 // @author       ThePlaguePT
 // @icon         https://i.imgur.com/JXzrSKy.jpeg
@@ -27,7 +27,7 @@
     const APP = Object.freeze({
         name: 'TW PT - AutoFarm - ThePlaguePT',
         shortName: 'TW PT - AutoFarm',
-        version: '1.7.3',
+        version: '1.7.5',
         id: 'twPtAutoFarm',
         buttonId: 'auto-farm-a-toggle',
         toolbarId: 'tp-theplaguept-script-bar',
@@ -112,6 +112,7 @@
         unitSpeed: `twPtAutoFarm.v1.${world}.unitSpeed`,
         captchaPause: `twPtAutoFarm.v1.${world}.captchaPause`,
         reportTargets: `twPtAutoFarm.v1.${world}.reportTargets`,
+        assistantPages: `twPtAutoFarm.v1.${world}.assistantPages`,
         wallJobs: `twPtAutoFarm.v1.${world}.wallJobs`,
     });
     const DEFAULT_SETTINGS = Object.freeze({
@@ -141,6 +142,7 @@
             enabled: false,
             profile: 'offensive',
             siege: 'ram',
+            radius: 50,
         },
     });
     const workerWindowName = `TW_PT_AutoFarm_${world}`;
@@ -187,6 +189,7 @@
         rallyLastRejection: '',
         mapLoad: null,
         wallReportLoad: null,
+        assistantPageIndex: null,
         navigatingWorker: false,
         workerWindow: null,
         managerOpenedWorker: false,
@@ -757,7 +760,7 @@
             #${APP.settingsId} .af-spy-off .af-spy-body{pointer-events:none}
             #${APP.settingsId} .af-wall-breaker-card .af-spy-head{flex-wrap:wrap}
             #${APP.settingsId} .af-wall-breaker-card .af-spy-status{white-space:normal}
-            #${APP.settingsId} .af-wall-breaker-card .af-spy-field{grid-template-columns:minmax(0,1fr)}
+            #${APP.settingsId} .af-wall-breaker-card .af-spy-field:has(select){grid-template-columns:minmax(0,1fr)}
             @media(max-width:800px){#${APP.settingsId} .af-general-grid{grid-template-columns:minmax(0,1fr);max-width:none}}
             @media(max-width:800px){#${APP.settingsId} .af-group-grid{grid-template-columns:1fr}}
             @media(max-width:950px){#${APP.settingsId} .af-model-grid{grid-template-columns:1fr}#${APP.settingsId} .af-settings-title{font-size:17px}}
@@ -876,7 +879,7 @@
                                         <input type="number" min="0" max="1000000" step="1" data-setting="spy.lightPerVillage" title="0 envia apenas batedores">
                                     </label>
                                     <label class="af-spy-field">
-                                        <span>Raio máximo</span>
+                                        <span>Raio máximo (campos)</span>
                                         <input type="number" min="1" max="200" step="1" data-setting="spy.radius">
                                     </label>
                                     <label class="af-spy-field">
@@ -920,6 +923,10 @@
                                             <option value="catapult">Catapultas</option>
                                             <option value="both">Aríetes e catapultas</option>
                                         </select>
+                                    </label>
+                                    <label class="af-spy-field">
+                                        <span>Raio máximo (campos)</span>
+                                        <input type="number" min="1" max="200" step="1" data-setting="wallBreaker.radius">
                                     </label>
                                 </div>
                                 <small class="af-spy-help">Envia um batedor após um relatório amarelo. Cada ataque de cerco usa 100 de população e pelo menos 5 unidades de cada arma escolhida. O perfil defensivo dá preferência a espadachins.</small>
@@ -1183,8 +1190,8 @@
         if (wallBreakerCard) {
             const active = state.settings.wallBreaker.enabled;
             wallBreakerCard.classList.toggle('af-wall-breaker-off', !active);
-            wallBreakerCard.querySelectorAll('select').forEach(select => {
-                select.disabled = !active;
+            wallBreakerCard.querySelectorAll('select,input[type="number"]').forEach(control => {
+                control.disabled = !active;
             });
             renderWallBreakerStatus(readRunState()?.round);
         }
@@ -2158,11 +2165,10 @@
         const index = Math.max(0, round.villages.indexOf(current));
         const reports = round.mode === 'assistant' && isAssistantFarmPage()
             ? ` · página ${Number(assistantFarmPageKey().split(':')[1]) + 1}`
-            : round.mode !== 'assistant' && round.farmStatus
-                ? ` · ${round.farmStatus}`
-                : '';
+            : '';
+        const status = round.farmStatus ? ` · ${round.farmStatus}` : '';
         const summary = `${round.groupName}: aldeia ${index + 1}/${round.villages.length} · ` +
-            `concluídas ${round.completedVillages.length}/${round.villages.length}${reports}`;
+            `concluídas ${round.completedVillages.length}/${round.villages.length}${reports}${status}`;
         label.textContent = /[.!?…]$/.test(summary) ? summary : `${summary}.`;
     }
 
@@ -2256,8 +2262,11 @@
             if (!assistant && !run.round.farmStatus) {
                 setRallyFarmStatus(run, 'A cruzar o mapa com os relatórios recentes…');
             }
+            if (assistant && !run.round.farmStatus) {
+                setRallyFarmStatus(run, 'A ordenar os alvos do Assistente por distância…');
+            }
             const farmData = assistant ? null : await getRoundMapFarmData(run);
-            const targets = assistant ? readAssistantFarmTargets() : farmData.targets;
+            const targets = assistant ? await getAssistantRoundTargets(run, generation) : farmData.targets;
             if (generation !== state.farmGeneration || !automationCanRun()) return;
             if (targets.length && Object.values(state.settings.models).some(config => (
                 farmModelIsConfigured(config, run.round.mode) && config.sameVillage.enabled
@@ -2274,8 +2283,13 @@
             if (generation !== state.farmGeneration || !automationCanRun()) return;
             const selection = assistant ? null : selectRallyFarmTask(targets, run);
             const task = assistant ? findNextAssistantTask(targets, run) : selection.task;
+            if (assistant && task?.pageUrl) {
+                setRallyFarmStatus(run, `A abrir a página do alvo mais próximo (${formatFarmDistance(task.distance)}).`);
+                navigateToAssistantTargetPage(task);
+                return;
+            }
             if (!task) {
-                if (!assistant) setRallyFarmStatus(run, describeRallyFarmStop(farmData, selection));
+                setRallyFarmStatus(run, assistant ? 'Sem mais alvos elegíveis.' : describeRallyFarmStop(farmData, selection));
                 finishRequested = true;
                 return;
             }
@@ -2286,7 +2300,9 @@
             const outcome = assistant ? await sendAssistantTask(task, run) : await sendFarmTask(task);
             if (generation !== state.farmGeneration || !automationCanRun()) return;
             if (outcome.sent) {
-                if (!assistant) {
+                if (assistant) {
+                    setRallyFarmStatus(run, `Modelo ${task.model.toUpperCase()} · ataque para ${task.target.x}|${task.target.y} (${formatFarmDistance(task.target.distance)}).`);
+                } else {
                     setRallyFarmStatus(run, describeRallyFarmSend(farmData, selection, 'ataque confirmado'));
                 }
                 nextDelay = randomizedAttackDelay();
@@ -2316,7 +2332,7 @@
         } catch (error) {
             if (generation !== state.farmGeneration || !automationCanRun()) return;
             const message = getAutomationErrorMessage(error);
-            if (!assistant) setRallyFarmStatus(run, message);
+            setRallyFarmStatus(run, message);
             console.warn(`[${APP.shortName}] Não foi possível preparar os ataques desta aldeia.`, error);
             notify('error', message);
             finishRequested = true;
@@ -2328,9 +2344,7 @@
                     if (state.settings.wallBreaker.enabled) finishCurrentVillageFarm();
                     else completeCurrentVillage();
                 }
-                else if (finishRequested) {
-                    if (!assistant || !hasUsableFarmModel() || !navigateToNextAssistantPage()) finishCurrentVillageFarm();
-                }
+                else if (finishRequested) finishCurrentVillageFarm();
                 else scheduleFarmStep(nextDelay);
             }
         }
@@ -2397,6 +2411,9 @@
         if (run.round.phase === 'changing_page') {
             if (run.round.mode !== 'assistant' || getVillageId() !== run.round.currentVillageId) {
                 beginVillageAfterNavigation(run);
+            } else if (run.round.assistantPage && run.round.assistantPage !== assistantFarmPageKey()) {
+                notify('error', 'O jogo abriu outra página do Assistente de Saque. A ronda desta aldeia terminou.');
+                finishCurrentVillageFarm(run);
             } else {
                 startFarmPage(run);
             }
@@ -2456,12 +2473,6 @@
     function finishCurrentVillageFarm(runValue) {
         const run = runValue || ensureRunState();
         run.round.farmCompleted = true;
-        if (state.settings?.wallBreaker.enabled) {
-            run.round.phase = 'breaking_walls';
-            writeRunState(run);
-            scheduleFarmStep(50);
-            return;
-        }
         finishWallBreakerPhase(run);
     }
 
@@ -2503,6 +2514,8 @@
     function wallBreakerReservesTarget(target, jobs) {
         const job = jobs[target.id] || (Number.isInteger(target.x) && Number.isInteger(target.y) &&
             Object.values(jobs).find(entry => entry.x === target.x && entry.y === target.y));
+        const coordinates = Number.isInteger(target.x) && Number.isInteger(target.y) ? target : job;
+        if (!isWithinFarmRadius(coordinates, state.settings.wallBreaker.radius)) return false;
         if (!job) return target.color === 'yellow';
         if (job.stage !== 'done' || job.wall !== 0) return true;
         return target.color === 'yellow' && isNewerWallReport(target.reportId, job.afterReportId);
@@ -2596,8 +2609,8 @@
         return report.color === 'blue' && (report.soloScout || report.troopsRead === false);
     }
 
-    async function getWallReports(run, villages, jobs) {
-        const key = farmTargetCacheKey(run);
+    async function getWallReports(run, villages, jobs, radius) {
+        const key = `${farmTargetCacheKey(run)}:${radius}`;
         const cached = state.wallReportLoad;
         if (cached?.key !== key || Date.now() >= cached.expiresAt) {
             const pending = new Map(villages.flatMap(village => {
@@ -2620,7 +2633,7 @@
             const current = state.settings?.wallBreaker;
             return generation === state.farmGeneration && automationCanRun() && state.ownsWorker &&
                 getVillageId() === sourceId && current?.enabled &&
-                current.profile === config.profile && current.siege === config.siege;
+                current.profile === config.profile && current.siege === config.siege && current.radius === config.radius;
         };
         if (!config.enabled) {
             finishWallBreakerPhase(run);
@@ -2632,13 +2645,13 @@
             const origin = getOriginCoordinates();
             if (!origin) throw new Error('Não foi possível ler a aldeia de origem.');
             const jobs = readWallJobs();
-            if (!run.round.farmCompleted && !Object.values(jobs).some(job => job.stage !== 'done')) return;
             for (const job of Object.values(jobs)) {
                 if (!job.sourceCoord && job.sourceId === sourceId) job.sourceCoord = `${origin.x}|${origin.y}`;
             }
             const data = await getRoundMapFarmData(run);
             if (!canContinue()) return;
-            const wallReports = await getWallReports(run, data.villages, jobs);
+            const nearbyVillages = data.villages.filter(village => village.distance > 0 && village.distance <= config.radius);
+            const wallReports = await getWallReports(run, nearbyVillages, jobs, config.radius);
             if (!canContinue()) return;
             const reportsByVillage = new Map(data.targets.map(target => [String(target.id), target]));
             const mapVillages = new Map(data.villages.map(village => [String(village.id), village]));
@@ -2655,9 +2668,8 @@
             let observed = '';
             let waiting = '';
             const missingTroops = new Set();
-            for (const village of data.villages) {
+            for (const village of nearbyVillages) {
                 const { distance } = village;
-                if (!distance) continue;
                 const id = String(village.id);
                 const job = jobs[id];
                 const report = reportsByVillage.get(id);
@@ -2684,7 +2696,6 @@
                     }
                     action.type = 'siege';
                 }
-                if (!run.round.farmCompleted && action.type !== 'siege') continue;
                 if (missingTroops.has(action.type)) continue;
                 if (action.type === 'siege' && !homeUnits && config.profile === 'defensive') {
                     homeUnits = await readWallTroopAvailability(sourceId);
@@ -2714,7 +2725,8 @@
                 if (!canContinue()) return;
                 if (result.sent) {
                     addConfirmedTargetCommand(village);
-                    observed = scouting ? `${coordinates} · Batedor enviado` : `${coordinates} · Cerco enviado contra a muralha de nível ${action.wall}`;
+                    const destination = `${coordinates} (${formatFarmDistance(distance)})`;
+                    observed = scouting ? `${destination} · Batedor enviado` : `${destination} · Cerco enviado contra a muralha de nível ${action.wall}`;
                     nextDelay = randomizedAttackDelay();
                 } else if (result.rateLimited) {
                     nextDelay = APP.commandRateWindowMs + APP.commandRateSafetyMs;
@@ -2731,7 +2743,7 @@
             }
             const current = ensureRunState();
             if (!observed) {
-                observed = waiting || current.round.wallStatus || 'Sem aldeias elegíveis';
+                observed = waiting || (nearbyVillages.length ? current.round.wallStatus : '') || 'Sem aldeias elegíveis no raio';
             }
             current.round.wallStatus = observed;
             writeRunState(current);
@@ -2899,9 +2911,7 @@
             (!wallJobs || !wallBreakerReservesTarget(village, wallJobs)) &&
             !history[String(village.id)] &&
             !attempted[String(village.id)]
-        )).sort((first, second) => (
-            first.distance - second.distance || first.id - second.id
-        )).slice(0, availableSlots);
+        )).sort(compareFarmDistance).slice(0, availableSlots);
 
         if (candidates.length === 0) {
             setSpyStatus(usesReports ? 'Sem novas BB sem relatório no raio' : 'Sem novas BB no raio');
@@ -2924,8 +2934,9 @@
             const run = ensureRunState();
             if (getActiveAttackCount('spy') >= currentConfig.maxAttacks) break;
             const target = candidates[index];
+            if (target.distance > currentConfig.radius) break;
             const units = { spy: currentConfig.scoutsPerVillage, light: currentConfig.lightPerVillage };
-            setSpyStatus(`${index + 1}/${candidates.length} · ${target.x}|${target.y}`);
+            setSpyStatus(`${index + 1}/${candidates.length} · ${target.x}|${target.y} (${formatFarmDistance(target.distance)})`);
 
             try {
                 const sent = await sendDirectSpyAttack(target, units, sourceId, usesReports);
@@ -3000,8 +3011,12 @@
 
     async function sendDirectSpyAttack(target, units, sourceId, verifyMapTarget = false) {
         const generation = state.farmGeneration;
-        const canSend = () => generation === state.farmGeneration && automationCanRun() &&
-            state.ownsWorker && state.settings?.spy?.enabled && getVillageId() === sourceId;
+        const canSend = () => {
+            const config = state.settings?.spy;
+            return generation === state.farmGeneration && automationCanRun() && state.ownsWorker &&
+                config?.enabled && getVillageId() === sourceId && isWithinFarmRadius(target, config.radius);
+        };
+        if (!canSend()) return false;
         const initialUrl = buildDirectAttackUrl(target.id, sourceId);
         const initialPage = await requestGamePage(initialUrl, { method: 'GET' }, APP.requestTimeoutMs);
         const initialDocument = new DOMParser().parseFromString(initialPage.text, 'text/html');
@@ -3014,7 +3029,7 @@
         applySpyTroops(commandData, units);
         applyDirectAttackTarget(commandForm, commandData, target);
         addGameSubmitControl(commandForm, commandData, ['attack']);
-        if (verifyMapTarget && !canSend()) return false;
+        if (!canSend()) return false;
         const confirmationPage = await submitGameForm(
             commandForm,
             initialPage.url,
@@ -3042,7 +3057,7 @@
         applyDirectAttackTarget(confirmationForm, confirmationData, target);
         addGameSubmitControl(confirmationForm, confirmationData, ['submit', 'send', 'attack']);
         await reserveCommandSendSlot();
-        if (verifyMapTarget && !canSend()) return false;
+        if (!canSend()) return false;
         const finalPage = await submitGameForm(
             confirmationForm,
             confirmationPage.url,
@@ -3262,7 +3277,7 @@
             currentRun.round.currentVillageId = current;
             currentRun.round.exhaustedModels = [];
             resetRoundTargetCapacity(currentRun);
-            currentRun.round.visitedPages = [];
+            currentRun.round.assistantPage = '';
             state.skippedTargets.clear();
             startFarmPage(currentRun);
         } finally {
@@ -3271,10 +3286,7 @@
     }
 
     function startFarmPage(run) {
-        if (run.round.mode === 'assistant') {
-            const pageKey = assistantFarmPageKey();
-            if (!run.round.visitedPages.includes(pageKey)) run.round.visitedPages.push(pageKey);
-        }
+        run.round.assistantPage = '';
         const newVillage = run.round.phase === 'changing_village';
         if (newVillage) {
             run.round.farmStatus = '';
@@ -3288,16 +3300,17 @@
         scheduleFarmStep(200);
     }
 
-    function navigateToNextAssistantPage() {
+    function navigateToAssistantTargetPage(task) {
+        try {
+            saveAssistantPageIndex(state.assistantPageIndex);
+        } catch (_) {
+            throw new Error('Não foi possível guardar a ordem dos alvos para mudar de página no Assistente de Saque.');
+        }
         const run = ensureRunState();
-        const next = findNextAssistantFarmPage(run.round.visitedPages);
-        if (!next) return false;
-        // Marcar antes de navegar evita voltar a pedir a mesma página se o jogo redirecionar.
-        run.round.visitedPages.push(next.key);
+        run.round.assistantPage = task.pageKey;
         run.round.phase = 'changing_page';
         writeRunState(run);
-        navigateRoundUrl(next.url);
-        return true;
+        navigateRoundUrl(task.pageUrl);
     }
 
     function completeCurrentVillage(runValue) {
@@ -3434,7 +3447,7 @@
         run.round.completedVillages = [];
         run.round.currentVillageId = '';
         run.round.exhaustedModels = [];
-        run.round.visitedPages = [];
+        run.round.assistantPage = '';
         run.round.farmStatus = '';
         state.rallyLastRejection = '';
         setSpyStatus(state.settings?.spy?.enabled ? 'Pronto' : 'Inativo');
@@ -3548,7 +3561,7 @@
 
         for (const target of targets) {
             const { distance } = target;
-            if (!target.barbarian || distance === 0) continue;
+            if (!target.barbarian || !Number.isFinite(distance) || distance <= 0) continue;
             if (wallJobs && wallBreakerReservesTarget(target, wallJobs)) {
                 nearestSkipped ??= { target, distance, reason: 'reservada para Partir Muralhas' };
                 continue;
@@ -3693,15 +3706,104 @@
         return parts.join(' · ');
     }
 
+    async function getAssistantRoundTargets(run, generation) {
+        const key = farmTargetCacheKey(run);
+        const currentUrl = new URL(window.location.href);
+        const currentPage = assistantFarmPageKey(currentUrl);
+        if (state.assistantPageIndex?.key !== key) {
+            let pages = null;
+            try {
+                const cached = JSON.parse(sessionStorage.getItem(keys.assistantPages) || 'null');
+                if (cached?.version === APP.version && cached.key === key && Array.isArray(cached.pages)) {
+                    pages = cached.pages;
+                }
+            } catch (_) {
+                // Sem cache, voltar a ler a lista do jogo.
+            }
+            pages ??= await indexAssistantPages(run, generation, currentPage, currentUrl);
+            state.assistantPageIndex = { key, pages };
+        }
+
+        const index = state.assistantPageIndex;
+        const page = index.pages.find(entry => entry.pageKey === currentPage);
+        const mapById = new Map((page?.targets || []).filter(target => target.id && target.mapCoordinates)
+            .map(target => [target.id, target]));
+        const currentTargets = rankAssistantTargets(readAssistantFarmTargets(), mapById);
+        if (page) page.targets = currentTargets.map(({ row, ...target }) => target);
+        return [
+            ...currentTargets,
+            ...index.pages.flatMap(({ pageKey, pageUrl, targets }) => pageKey === currentPage ? [] :
+                targets.map(target => ({ ...target, pageKey, pageUrl }))),
+        ];
+    }
+
+    function saveAssistantPageIndex(index) {
+        const { key, pages } = index;
+        sessionStorage.setItem(keys.assistantPages, JSON.stringify({ version: APP.version, key, pages }));
+    }
+
+    async function indexAssistantPages(run, generation, currentPage, currentUrl) {
+        const pages = [];
+        const visited = [];
+        const mapById = new Map((await fetchBarbarianVillages()).map(village => [String(village.id), village]));
+        let url = currentPage === 'page:0' ? currentUrl : new URL(buildFarmUrl(getVillageId(), 'assistant'));
+        let documentValue = currentPage === 'page:0' ? document : null;
+        const sourceVillage = getVillageId();
+        while (url && generation === state.farmGeneration && automationCanRun()) {
+            const pageKey = assistantFarmPageKey(url);
+            if (!documentValue) {
+                const page = await requestBackgroundPage(url.href, APP.requestTimeoutMs);
+                const responseUrl = new URL(page.url, url);
+                documentValue = new DOMParser().parseFromString(page.text, 'text/html');
+                const group = responseUrl.searchParams.get('group');
+                const village = responseUrl.searchParams.get('village');
+                if (responseUrl.origin !== currentUrl.origin || responseUrl.pathname !== currentUrl.pathname ||
+                    responseUrl.searchParams.get('screen') !== 'am_farm' || village !== sourceVillage ||
+                    (group !== null && group !== run.round.groupId) || assistantFarmPageKey(responseUrl) !== pageKey ||
+                    !documentValue.querySelector('#plunder_list,#am_widget_Farm,#farm_commands')) {
+                    throw new Error('Não foi possível confirmar a ordem por distância nas páginas do Assistente de Saque.');
+                }
+                url = responseUrl;
+            }
+            url.searchParams.delete(workerUrlParameter);
+            const targets = rankAssistantTargets(readAssistantFarmTargets(documentValue, url.href), mapById)
+                .map(({ row, ...target }) => target);
+            pages.push({ pageKey, pageUrl: url.href, targets });
+            visited.push(pageKey);
+            const next = findNextAssistantFarmPage(visited, documentValue, url.href);
+            url = next ? new URL(next.url) : null;
+            if (url) url.searchParams.set('group', run.round.groupId);
+            documentValue = url && assistantFarmPageKey(url) === currentPage ? document : null;
+        }
+        return pages;
+    }
+
+    function rankAssistantTargets(targets, mapById) {
+        const origin = getOriginCoordinates();
+        return targets.map(target => {
+            const village = mapById.get(target.id);
+            if (!origin || !village) return target;
+            const { x, y } = village;
+            return { ...target, x, y, mapCoordinates: true, key: `coord:${x}|${y}`, distance: Math.hypot(x - origin.x, y - origin.y) };
+        });
+    }
+
     function findNextAssistantTask(targets, run) {
         const sourceId = getVillageId();
         const activeCounts = getActiveAttackCounts();
         const wallJobs = state.settings.wallBreaker?.enabled ? readWallJobs() : null;
         for (const target of [...targets].sort(compareFarmDistance)) {
-            if (assistantTargetWasProcessed(run, target) || target.distance === 0 || target.id === sourceId) continue;
+            if (!Number.isFinite(target.distance) || target.distance <= 0 ||
+                assistantTargetWasProcessed(run, target) || target.id === sourceId) continue;
             if (wallJobs && wallBreakerReservesTarget(target, wallJobs)) continue;
             for (const [model, config] of Object.entries(state.settings.models)) {
                 if (!assistantModelCanSend(model, config, target, run, activeCounts)) continue;
+                if (target.pageUrl) {
+                    if (target.availableModels.includes(model)) {
+                        return { pageKey: target.pageKey, pageUrl: target.pageUrl, distance: target.distance };
+                    }
+                    continue;
+                }
                 const task = getAssistantFarmTask(target, model);
                 if (task) return task;
             }
@@ -3717,7 +3819,8 @@
 
     function assistantModelCanSend(model, config, target, run, activeCounts) {
         return config.enabled && !run.round.exhaustedModels.includes(model) &&
-            Boolean(target.color && config.reports[target.color]) &&
+            (target.color ? Boolean(config.reports[target.color]) :
+                Boolean(target.pageUrl && Object.values(config.reports).some(Boolean))) &&
             (!config.distance.enabled || target.distance <= config.distance.max) &&
             (!config.wall.enabled || (Number.isFinite(target.wall) && target.wall <= config.wall.max)) &&
             matchesFarmLoot(config.loot, target, true) &&
@@ -4536,36 +4639,34 @@
         return accountManager;
     }
 
-    function readAssistantFarmTargets() {
-        const list = document.querySelector('#plunder_list') || document.querySelector('#am_widget_Farm');
+    function readAssistantFarmTargets(documentValue = document, pageUrl = window.location.href) {
+        const list = documentValue.querySelector('#plunder_list') || documentValue.querySelector('#am_widget_Farm');
         if (!list) return [];
         const origin = getOriginCoordinates();
         return Array.from(list.querySelectorAll('tr')).flatMap(row => {
             const button = row.querySelector('a.farm_icon_a,a.farm_icon_b,a.farm_icon_c');
             if (!button) return [];
             const link = row.querySelector('a[href*="screen=info_village"],a[href*="target="]');
-            const linkUrl = assistantUrl(link?.getAttribute('href'));
+            const linkUrl = assistantUrl(link?.getAttribute('href'), pageUrl);
             const id = assistantId(row.id?.match(/^village_(\d+)/)?.[1]) ||
                 assistantId(linkUrl?.searchParams.get('target')) ||
                 assistantId(linkUrl?.searchParams.get('id')) ||
                 assistantId(readAssistantNativeArguments(button)?.target);
             const coords = getCoordinates(link?.textContent) || getCoordinates(row.textContent);
             if (!id && !coords) return [];
-            const distanceNode = row.querySelector('[data-distance],td.distance,td[class*="distance"]');
-            const distanceText = String(distanceNode?.getAttribute('data-distance') || distanceNode?.textContent || '').trim().replace(',', '.');
-            const distance = origin && coords ? Math.hypot(coords.x - origin.x, coords.y - origin.y)
-                : /^\d+(?:\.\d+)?$/.test(distanceText) ? Number(distanceText) : Infinity;
+            const distance = origin && coords ? Math.hypot(coords.x - origin.x, coords.y - origin.y) : Infinity;
             return [{
                 id,
                 ...coords,
                 key: coords ? `coord:${coords.x}|${coords.y}` : `village:${id}`,
                 row,
                 color: readAssistantReportColor(row),
-                reportId: readAssistantRowReportId(row),
+                reportId: readAssistantRowReportId(row, pageUrl),
                 lootType: readAssistantLootType(row),
                 wall: readAssistantWall(row),
                 distance,
                 activeCount: readAssistantRowAttacks(row),
+                availableModels: ['a', 'b', 'c'].filter(model => Boolean(getAssistantModelButton(row, model))),
             }];
         });
     }
@@ -4575,9 +4676,9 @@
         return /^[1-9]\d*$/.test(id) ? id : '';
     }
 
-    function readAssistantRowReportId(row) {
+    function readAssistantRowReportId(row, pageUrl = window.location.href) {
         const link = row.querySelector('a[href*="screen=report"][href*="view="]');
-        return assistantUrl(link?.getAttribute('href'))?.searchParams.get('view') || '';
+        return assistantUrl(link?.getAttribute('href'), pageUrl)?.searchParams.get('view') || '';
     }
 
     function assistantUrl(value, base = window.location.href) {
@@ -4597,7 +4698,8 @@
         for (const marker of markers) {
             const color = readReportMarkerColor(marker);
             if (color) return color;
-            const computed = window.getComputedStyle?.(marker);
+            const computed = marker.ownerDocument === document && marker.isConnected
+                ? window.getComputedStyle?.(marker) : null;
             const fromImage = normalizeReportColor(computed?.backgroundImage);
             if (fromImage) return fromImage;
             const rgb = computed?.backgroundColor?.match(/rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/i);
@@ -4661,10 +4763,16 @@
         return match ? { target: match[1], template: match[2] } : null;
     }
 
-    function getAssistantFarmTask(target, model) {
-        const button = target.row.querySelector(`a.farm_icon_${model}`);
+    function getAssistantModelButton(row, model) {
+        const button = row.querySelector(`a.farm_icon_${model}`);
         if (!button || button.classList.contains('farm_icon_disabled') || button.hasAttribute('disabled') ||
             button.getAttribute('aria-disabled') === 'true' || button.closest('.farm_icon_disabled')) return null;
+        return button;
+    }
+
+    function getAssistantFarmTask(target, model) {
+        const button = getAssistantModelButton(target.row, model);
+        if (!button) return null;
         const templateId = assistantId(button.getAttribute('data-template-id') ||
             button.getAttribute('data-template') || readAssistantNativeArguments(button)?.template);
         return { target, model, button, distance: target.distance, templateId, units: readAssistantTemplateUnits(model, templateId, target.row) };
@@ -4712,14 +4820,14 @@
         return 'page:0';
     }
 
-    function findNextAssistantFarmPage(visitedPages = []) {
-        const current = new URL(window.location.href);
+    function findNextAssistantFarmPage(visitedPages = [], documentValue = document, pageUrl = window.location.href) {
+        const current = new URL(pageUrl, window.location.href);
         const currentKey = assistantFarmPageKey(current);
         const visited = new Set(visitedPages);
         visited.add(currentKey);
         const pages = new Map();
         const selector = '#plunder_list_nav a[href],#plunder_list_nav option[value],.paged-nav-item a[href],.paged-nav a[href],.paged-nav option[value],#am_widget_Farm select[name*="page" i] option[value]';
-        const controls = Array.from(document.querySelectorAll(selector));
+        const controls = Array.from(documentValue.querySelectorAll(selector));
         const inferParameter = (...urls) => ['Farm_page', 'farm_page', 'page'].find(name =>
             urls.some(url => url?.searchParams.has(name)));
         const knownParameter = inferParameter(current, ...controls.map(control => assistantUrl(control.getAttribute('href'), current.href)));
@@ -5340,6 +5448,13 @@
         const village = window.game_data?.village;
         if (!village) return null;
         return parseMapCoordinates(village.x, village.y) || getCoordinates(village.coord);
+    }
+
+    function isWithinFarmRadius(target, radius) {
+        const origin = getOriginCoordinates();
+        if (!origin || !Number.isInteger(target?.x) || !Number.isInteger(target?.y)) return false;
+        const distance = Math.hypot(target.x - origin.x, target.y - origin.y);
+        return distance > 0 && distance <= radius;
     }
 
     function parseMapCoordinates(x, y) {
@@ -5966,10 +6081,7 @@
             currentVillageId: /^\d+$/.test(String(source.currentVillageId || ''))
                 ? String(source.currentVillageId)
                 : '',
-            visitedPages: Array.from(new Set(
-                (Array.isArray(source.visitedPages) ? source.visitedPages : [])
-                    .filter(key => typeof key === 'string' && /^page:\d+$/.test(key))
-            )).slice(0, 500),
+            assistantPage: /^page:\d+$/.test(source.assistantPage) ? source.assistantPage : '',
             exhaustedModels: Array.from(new Set(
                 (Array.isArray(source.exhaustedModels) ? source.exhaustedModels : [])
                     .filter(model => ['a', 'b', 'c'].includes(model))
@@ -6273,6 +6385,7 @@
             models,
             wallBreaker: {
                 enabled: booleanValue(wallBreakerSource.enabled, DEFAULT_SETTINGS.wallBreaker.enabled),
+                radius: integerValue(wallBreakerSource.radius, DEFAULT_SETTINGS.wallBreaker.radius, 1, 200),
                 profile: ['offensive', 'defensive'].includes(wallBreakerSource.profile)
                     ? wallBreakerSource.profile : DEFAULT_SETTINGS.wallBreaker.profile,
                 siege: ['ram', 'catapult', 'both'].includes(wallBreakerSource.siege)
