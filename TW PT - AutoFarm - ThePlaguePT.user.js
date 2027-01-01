@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW PT - AutoFarm - ThePlaguePT
 // @namespace    theplaguept.tw.autofarm
-// @version      1.7.7
+// @version      1.7.8
 // @description  AutoFarm pelo Assistente de Saque ou pela Praça de Reuniões, cruzando mapa e relatórios.
 // @author       ThePlaguePT
 // @icon         https://i.imgur.com/JXzrSKy.jpeg
@@ -27,7 +27,7 @@
     const APP = Object.freeze({
         name: 'TW PT - AutoFarm - ThePlaguePT',
         shortName: 'TW PT - AutoFarm',
-        version: '1.7.7',
+        version: '1.7.8',
         id: 'twPtAutoFarm',
         buttonId: 'auto-farm-a-toggle',
         toolbarId: 'tp-theplaguept-script-bar',
@@ -1212,8 +1212,8 @@
             status.textContent = `Ronda em ${FARM_MODES[round.mode]} · próxima ronda em ${FARM_MODES[mode]}.`;
         } else {
             const help = {
-                assistant: 'Usa os modelos do jogo. Sem relatórios, envia A/B pelo mapa através da Praça de Reuniões.',
-                rally: 'Envia da bárbara elegível mais próxima para a mais distante. Com a lista de relatórios vazia, usa as aldeias do mapa.',
+                assistant: 'Usa os modelos do jogo. Para bárbaras sem relatório, envia A/B pela Praça de Reuniões.',
+                rally: 'Percorre as bárbaras do mapa da mais próxima para a mais distante, mesmo quando algumas ainda não têm relatório.',
             };
             status.textContent = help[mode];
         }
@@ -2273,12 +2273,14 @@
             }
             const assistantTargets = assistant ? await getAssistantRoundTargets(run, generation) : [];
             if (generation !== state.farmGeneration || !automationCanRun()) return;
-            const useAssistant = assistant && assistantTargets.length > 0;
-            const farmData = useAssistant ? null : await getRoundMapFarmData(run);
-            let farmTargets = assistantTargets;
-            if (!useAssistant) {
-                farmTargets = assistant || farmData.fallbackTargets.length ? farmData.fallbackTargets : farmData.targets;
+            let farmData = null;
+            try {
+                farmData = await getRoundMapFarmData(run);
+            } catch (error) {
+                if (!assistantTargets.length || !automationCanRun()) throw error;
+                console.warn(`[${APP.shortName}] O envio pelo mapa está indisponível nesta ronda.`, error);
             }
+            const farmTargets = assistant ? mergeAssistantMapTargets(assistantTargets, farmData?.fallbackTargets || []) : farmData.farmTargets;
             if (generation !== state.farmGeneration || !automationCanRun()) return;
             if (farmTargets.length && Object.values(state.settings.models).some(config => (
                 farmModelIsConfigured(config, run.round.mode) && config.sameVillage.enabled
@@ -2293,27 +2295,29 @@
                 }
             }
             if (generation !== state.farmGeneration || !automationCanRun()) return;
-            const selection = useAssistant ? null : selectRallyFarmTask(farmTargets, run);
-            const task = useAssistant ? findNextAssistantTask(targets, run) : selection.task;
-            if (useAssistant && task?.pageUrl) {
+            const selection = assistant ? null : selectRallyFarmTask(farmTargets, run);
+            const task = assistant ? findNextAssistantTask(farmTargets, run) : selection.task;
+            if (assistant && task?.pageUrl) {
                 setRallyFarmStatus(run, `A abrir a página do alvo mais próximo (${formatFarmDistance(task.distance)}).`);
                 navigateToAssistantTargetPage(task);
                 return;
             }
             if (!task) {
-                setRallyFarmStatus(run, useAssistant ? 'Sem mais alvos elegíveis.' : describeRallyFarmStop(farmData, selection));
+                setRallyFarmStatus(run, assistant ? describeAssistantFarmStop(farmData) : describeRallyFarmStop(farmData, selection));
                 finishRequested = true;
                 return;
             }
 
-            if (!useAssistant) {
+            const useAssistant = assistant && !task.target.withoutReport;
+            if (!assistant) {
                 setRallyFarmStatus(run, describeRallyFarmSend(farmData, selection, 'a preparar ataque'));
             }
             const outcome = useAssistant ? await sendAssistantTask(task, run) : await sendFarmTask(task);
             if (generation !== state.farmGeneration || !automationCanRun()) return;
             if (outcome.sent) {
-                if (useAssistant) {
-                    setRallyFarmStatus(run, `Modelo ${task.model.toUpperCase()} · ataque para ${task.target.x}|${task.target.y} (${formatFarmDistance(task.target.distance)}).`);
+                if (assistant) {
+                    const source = task.target.withoutReport ? ' · mapa, sem relatório' : '';
+                    setRallyFarmStatus(run, `Modelo ${task.model.toUpperCase()} · ataque para ${task.target.x}|${task.target.y} (${formatFarmDistance(task.target.distance)})${source}.`);
                 } else {
                     setRallyFarmStatus(run, describeRallyFarmSend(farmData, selection, 'ataque confirmado'));
                 }
@@ -2323,7 +2327,7 @@
                 if (assistant) leaveVillage = exhausted;
                 else finishRequested = exhausted;
                 const message = `Modelo ${task.model.toUpperCase()} · ${outcome.message || 'Tropas insuficientes nesta aldeia.'}`;
-                setRallyFarmStatus(run, exhausted && !useAssistant ? `${message} · ${describeRallyFarmStop(farmData, selection)}` : message);
+                setRallyFarmStatus(run, exhausted && !assistant ? `${message} · ${describeRallyFarmStop(farmData, selection)}` : message);
                 nextDelay = 50;
             } else if (outcome.rateLimited) {
                 nextDelay = APP.commandRateWindowMs + APP.commandRateSafetyMs;
@@ -3518,18 +3522,25 @@
             distance: Math.hypot(village.x - origin.x, village.y - origin.y),
         })).sort(compareFarmDistance);
         if (!automationCanRun()) throw new Error('A leitura do mapa foi interrompida.');
-        if (!villages.length) return { villages, targets: [], fallbackTargets: [], scanned: 0, limited: false, unresolvedIds: [] };
+        if (!villages.length) return { villages, targets: [], farmTargets: [], fallbackTargets: [], scanned: 0, limited: false, unresolvedIds: [] };
         const { targets, scanned, limited, unresolvedIds } = await loadRoundReportTargets(farmTargetCacheKey(run), villages);
         const matched = matchMapFarmReports(villages, targets);
-        const matchedIds = new Set(matched.map(target => target.id));
-        const nearestWithoutReport = villages.find(village => village.distance > 0 && !matchedIds.has(village.id));
-        const fallbackTargets = scanned === 0 && !limited ? villages.filter(village => village.distance > 0).map(village => ({
-            ...village,
-            key: `coord:${village.x}|${village.y}`,
-            barbarian: true,
-            withoutReport: true,
-        })) : [];
-        return { villages, targets: matched, fallbackTargets, scanned, limited, unresolvedIds, nearestWithoutReport };
+        const matchedById = new Map(matched.map(target => [target.id, target]));
+        const unavailableIds = new Set(unresolvedIds);
+        const nearestWithoutReport = villages.find(village => village.distance > 0 && !matchedById.has(village.id));
+        const farmTargets = villages.flatMap(village => {
+            const reported = matchedById.get(village.id);
+            if (reported) return [reported];
+            if (limited || unavailableIds.has(village.id) || village.distance <= 0) return [];
+            return [{
+                ...village,
+                key: `coord:${village.x}|${village.y}`,
+                barbarian: true,
+                withoutReport: true,
+            }];
+        });
+        const fallbackTargets = farmTargets.filter(target => target.withoutReport);
+        return { villages, targets: matched, farmTargets, fallbackTargets, scanned, limited, unresolvedIds, nearestWithoutReport };
     }
 
     function matchMapFarmReports(villages, reports) {
@@ -3572,14 +3583,7 @@
         const activeAttacks = readActiveAttacks();
         const sourceId = getVillageId();
         const activeCounts = getActiveAttackCounts(activeAttacks.filter(attack => attack.sourceId === sourceId));
-        const withoutReports = targets[0].withoutReport === true;
-        const assistantFallback = withoutReports && run.round.mode === 'assistant';
-        const models = Object.entries(state.settings.models).flatMap(([model, config]) => {
-            if (!assistantFallback) return farmModelIsConfigured(config) ? [[model, config, config.units]] : [];
-            if (!config.enabled || !['a', 'b'].includes(model)) return [];
-            const units = readAssistantFallbackUnits(model);
-            return Object.values(units).some(amount => amount > 0) ? [[model, config, units]] : [];
-        });
+        const models = Object.entries(state.settings.models).filter(([, config]) => farmModelIsConfigured(config));
         const modelsByLoot = {
             full: orderRallyFarmModelsForLoot(models, 'full'),
             partial: orderRallyFarmModelsForLoot(models, 'partial'),
@@ -3612,7 +3616,7 @@
             const filterReasons = [];
             let targetActiveCount;
             const matchingOrder = modelsByLoot[target.lootType] || models;
-            for (const [model, config, units] of matchingOrder) {
+            for (const [model, config] of matchingOrder) {
                 const blockedByFilter = getRallyFarmFilterReason(config, target, distance);
                 if (blockedByFilter) {
                     filterReasons.push(`modelo ${model.toUpperCase()}, ${blockedByFilter}`);
@@ -3637,7 +3641,7 @@
                         continue;
                     }
                 }
-                return { task: { model, target, distance, units }, rejected, sent, nearestSkipped };
+                return { task: { model, target, distance, units: config.units }, rejected, sent, nearestSkipped };
             }
             rejected[reason] += 1;
             nearestSkipped ??= {
@@ -3666,7 +3670,7 @@
         if (distance > getEffectiveFarmRadius()) return 'fora do raio global';
         if (target.withoutReport) {
             if (config.distance.enabled && distance > config.distance.max) return 'fora da distância configurada';
-            return config.wall.enabled ? 'nível da muralha desconhecido e limite ativo' : null;
+            return config.wall.enabled && config.wall.max < 20 ? 'nível da muralha desconhecido e limite ativo' : null;
         }
         if (!target.color) return 'cor do relatório desconhecida';
         if (!config.reports[target.color]) return 'cor do relatório desativada';
@@ -3718,12 +3722,12 @@
     }
 
     function describeRallyFarmStop(data, { rejected, sent, nearestSkipped }) {
-        const parts = [data.fallbackTargets.length ? 'Mapa · sem relatórios' : `${data.targets.length} bárbaras com relatório`, `${sent} envios`];
+        const parts = [`${data.targets.length} bárbaras com relatório`, `${sent} envios`];
         if (nearestSkipped) {
             const { target, reason } = nearestSkipped;
             parts.push(`Aldeia ignorada mais próxima: ${target.x}|${target.y} (${reason})`);
         }
-        if (data.nearestWithoutReport && !data.fallbackTargets.length) {
+        if (data.nearestWithoutReport && (data.limited || data.unresolvedIds.includes(data.nearestWithoutReport.id))) {
             const village = data.nearestWithoutReport;
             parts.push(`${village.x}|${village.y} ${describeMissingMapReport(data, village)}`);
         }
@@ -3823,15 +3827,47 @@
         });
     }
 
+    function mergeAssistantMapTargets(targets, fallbackTargets) {
+        const listed = new Set(targets.map(target => target.key));
+        const listedIds = new Set(targets.map(target => String(target.id)));
+        return [...targets, ...fallbackTargets.filter(target => (
+            !listed.has(target.key) && !listedIds.has(String(target.id))
+        ))];
+    }
+
+    function describeAssistantFarmStop(data) {
+        if (!data?.fallbackTargets.length) return 'Sem mais alvos elegíveis.';
+        const models = Object.entries(state.settings.models).filter(([model, config]) => (
+            config.enabled && ['a', 'b'].includes(model)
+        ));
+        if (!models.some(([model]) => Object.values(readAssistantFallbackUnits(model)).some(amount => amount > 0))) {
+            return 'Mapa · define as tropas de um modelo A ou B ativo.';
+        }
+        if (models.every(([, config]) => config.wall.enabled && config.wall.max < 20)) {
+            return 'Mapa · os modelos A/B ativos exigem um nível de muralha conhecido.';
+        }
+        return 'Sem mais alvos elegíveis na lista ou no mapa.';
+    }
+
     function findNextAssistantTask(targets, run) {
         const sourceId = getVillageId();
         const activeCounts = getActiveAttackCounts();
         const wallJobs = state.settings.wallBreaker?.enabled ? readWallJobs() : null;
+        const fallbackUnits = new Map();
         for (const target of [...targets].sort(compareFarmDistance)) {
             if (!Number.isFinite(target.distance) || target.distance <= 0 ||
                 assistantTargetWasProcessed(run, target) || target.id === sourceId) continue;
             if (wallJobs && wallBreakerReservesTarget(target, wallJobs)) continue;
             for (const [model, config] of Object.entries(state.settings.models)) {
+                if (target.withoutReport) {
+                    if (!['a', 'b'].includes(model) || !config.enabled || run.round.exhaustedModels.includes(model) ||
+                        getRallyFarmFilterReason(config, target, target.distance) || !modelHasCapacity(model, config, activeCounts) ||
+                        (config.sameVillage.enabled && countAttacksForTarget(target) >= getSameVillageLimit(config))) continue;
+                    if (!fallbackUnits.has(model)) fallbackUnits.set(model, readAssistantFallbackUnits(model));
+                    const units = fallbackUnits.get(model);
+                    if (Object.values(units).some(amount => amount > 0)) return { target, model, units, distance: target.distance };
+                    continue;
+                }
                 if (!assistantModelCanSend(model, config, target, run, activeCounts)) continue;
                 if (target.pageUrl) {
                     if (target.availableModels.includes(model)) {
@@ -4041,6 +4077,7 @@
         let cacheChanged = false;
         let lastDetailError = null;
         let detailFailures = 0;
+        let reportWithoutLocationFailed = false;
         let validatedDetails = 0;
         for (const report of reports) {
             if (!automationCanRun()) break;
@@ -4072,16 +4109,17 @@
                     if (state.captchaPaused || !automationCanRun() || isCommandRateLimitMessage(message) || /\(429\)/.test(message)) throw error;
                     lastDetailError = error;
                     detailFailures += 1;
-                    if (!wallJobs && barbarians.has(report.targetHint)) {
-                        const previous = unreadableTargets.get(report.targetHint);
-                        if (!previous || isNewerWallReport(report.id, previous)) unreadableTargets.set(report.targetHint, report.id);
-                    }
+                    if (!wallJobs && barbarians.has(report.targetHint)) markUnreadableFarmReport(unreadableTargets, report);
+                    else if (!report.targetHint) reportWithoutLocationFailed = true;
                     continue;
                 }
                 cache.set(report.id, detail);
                 cacheChanged = true;
             }
-            if (!detail) continue;
+            if (!detail) {
+                if (!wallJobs && barbarians.has(report.targetHint)) markUnreadableFarmReport(unreadableTargets, report);
+                continue;
+            }
             validatedDetails += 1;
             const village = barbariansById.get(detail.villageId);
             if (!village || (Number.isInteger(detail.x) && (detail.x !== village.x || detail.y !== village.y))) continue;
@@ -4126,7 +4164,7 @@
         }
         if (detailFailures) {
             console.warn(`[${APP.shortName}] ${detailFailures} relatório(s) recente(s) indisponível(is).`, lastDetailError);
-            if (!validatedDetails) throw new Error('Não foi possível ler os detalhes dos relatórios recentes.');
+            if (wallJobs && !validatedDetails) throw new Error('Não foi possível ler os detalhes dos relatórios recentes.');
         }
         if (wallJobs) return targets;
         const unresolvedIds = [];
@@ -4139,9 +4177,14 @@
         return {
             targets: Array.from(targets.values()),
             scanned,
-            limited,
+            limited: limited || reportWithoutLocationFailed,
             unresolvedIds,
         };
+    }
+
+    function markUnreadableFarmReport(unreadableTargets, report) {
+        const previous = unreadableTargets.get(report.targetHint);
+        if (!previous || isNewerWallReport(report.id, previous)) unreadableTargets.set(report.targetHint, report.id);
     }
 
     function wallReportMatchesBaseline(id, job) {
@@ -4830,7 +4873,8 @@
         }
         if (Object.values(units).some(amount => amount > 0) || model === 'c') return units;
         const form = document.querySelector('form[action*="action=edit_all"]') ||
-            document.querySelector('#am_widget_Farm form[action*="am_farm"]');
+            document.querySelector('#am_widget_Farm form[action*="am_farm"]') ||
+            document.querySelector('form[action*="am_farm"]:has(input[name^="template"])');
         const rows = new Map();
         for (const input of form?.querySelectorAll('input[name]') || []) {
             const unit = Object.keys(UNIT_MINUTES_PER_FIELD).find(name =>
@@ -4841,16 +4885,39 @@
             if (!rows.has(row)) rows.set(row, {});
             rows.get(row)[unit] = Number(input.value);
         }
-        for (const [row, values] of rows) {
-            const previous = row.previousElementSibling;
-            if (row.querySelector(`.farm_icon_${model}`) || previous?.querySelector(`.farm_icon_${model}`)) return values;
+        const icon = `.farm_icon_${model},.farm-icon-${model},img[src*="/farm/${model}."]`;
+        for (const adjacent of [row => row, row => row.previousElementSibling, row => row.nextElementSibling]) {
+            for (const [row, values] of rows) {
+                if (adjacent(row)?.querySelector(icon)) return values;
+            }
         }
         const presets = Array.from(rows.values());
         return presets.length === 2 ? presets[model === 'a' ? 0 : 1] : units;
     }
 
     function readAssistantFallbackUnits(model) {
-        return normalizeFarmUnits(readAssistantTemplateUnits(model, '', null));
+        const iconSelector = `.farm_icon_${model},.farm-icon-${model},img[src*="/farm/${model}."]`;
+        const button = document.querySelector(`#plunder_list a.farm_icon_${model},#am_widget_Farm a.farm_icon_${model}`);
+        let templateId = assistantId(button?.getAttribute('data-template-id') ||
+            button?.getAttribute('data-template') || readAssistantNativeArguments(button)?.template);
+        if (!templateId) {
+            const inputs = document.querySelectorAll('form[action*="edit_all"] input[type="hidden"],form[action*="am_farm"] input[type="hidden"]');
+            let nextRowId = '';
+            for (const input of inputs) {
+                if (!/(?:templates?.*\[id\]|template_id)/i.test(input.name)) continue;
+                const row = input.closest('tr');
+                const id = assistantId(input.value);
+                if (!row || !id) continue;
+                if (row.querySelector(iconSelector) || row.previousElementSibling?.querySelector(iconSelector)) {
+                    templateId = id;
+                    break;
+                }
+                if (row.nextElementSibling?.querySelector(iconSelector)) nextRowId ||= id;
+            }
+            templateId ||= nextRowId;
+        }
+        const units = normalizeFarmUnits(readAssistantTemplateUnits(model, templateId, null));
+        return Object.values(units).some(amount => amount > 0) ? units : state.settings.models[model].units;
     }
 
     function assistantFarmPageKey(urlValue = window.location.href) {
@@ -5265,8 +5332,8 @@
                 (coordinates && (coordinates.x !== target.x || coordinates.y !== target.y))) {
                 return 'A aldeia da confirmação difere da aldeia do relatório.';
             }
-            if ((coordinates || (target.id && village === target.id)) &&
-                link.closest('tr')?.querySelector('a[href*="screen=info_player"]')) {
+            const owner = link.closest('tr')?.querySelector('a[href*="screen=info_player"]');
+            if ((coordinates || (target.id && village === target.id)) && owner && getRallyLinkId(owner) !== '0') {
                 return 'A aldeia alvo agora pertence a um jogador.';
             }
         }
