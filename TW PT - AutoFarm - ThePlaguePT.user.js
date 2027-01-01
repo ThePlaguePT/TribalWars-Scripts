@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW PT - AutoFarm - ThePlaguePT
 // @namespace    theplaguept.tw.autofarm
-// @version      1.7.8
+// @version      1.7.9
 // @description  AutoFarm pelo Assistente de Saque ou pela Praça de Reuniões, cruzando mapa e relatórios.
 // @author       ThePlaguePT
 // @icon         https://i.imgur.com/JXzrSKy.jpeg
@@ -27,7 +27,7 @@
     const APP = Object.freeze({
         name: 'TW PT - AutoFarm - ThePlaguePT',
         shortName: 'TW PT - AutoFarm',
-        version: '1.7.8',
+        version: '1.7.9',
         id: 'twPtAutoFarm',
         buttonId: 'auto-farm-a-toggle',
         toolbarId: 'tp-theplaguept-script-bar',
@@ -186,8 +186,6 @@
         captchaCheckTimer: 0,
         captchaResumeTimer: 0,
         captchaReloadTimer: 0,
-        skippedTargets: new Set(),
-        rallyLastRejection: '',
         mapLoad: null,
         wallReportLoad: null,
         assistantPageIndex: null,
@@ -2295,32 +2293,27 @@
                 }
             }
             if (generation !== state.farmGeneration || !automationCanRun()) return;
-            const selection = assistant ? null : selectRallyFarmTask(farmTargets, run);
-            const task = assistant ? findNextAssistantTask(farmTargets, run) : selection.task;
+            const selection = assistant ? findNextAssistantTask(farmTargets, run) : selectRallyFarmTask(farmTargets, run);
+            const { task } = selection;
             if (assistant && task?.pageUrl) {
                 setRallyFarmStatus(run, `A abrir a página do alvo mais próximo (${formatFarmDistance(task.distance)}).`);
                 navigateToAssistantTargetPage(task);
                 return;
             }
             if (!task) {
-                setRallyFarmStatus(run, assistant ? describeAssistantFarmStop(farmData) : describeRallyFarmStop(farmData, selection));
+                setRallyFarmStatus(run, assistant ? describeAssistantFarmStop(farmData, selection) : describeRallyFarmStop(farmData, selection));
                 finishRequested = true;
                 return;
             }
 
             const useAssistant = assistant && !task.target.withoutReport;
             if (!assistant) {
-                setRallyFarmStatus(run, describeRallyFarmSend(farmData, selection, 'a preparar ataque'));
+                setRallyFarmStatus(run, describeFarmSend(farmData, selection, 'a preparar ataque'));
             }
             const outcome = useAssistant ? await sendAssistantTask(task, run) : await sendFarmTask(task);
             if (generation !== state.farmGeneration || !automationCanRun()) return;
             if (outcome.sent) {
-                if (assistant) {
-                    const source = task.target.withoutReport ? ' · mapa, sem relatório' : '';
-                    setRallyFarmStatus(run, `Modelo ${task.model.toUpperCase()} · ataque para ${task.target.x}|${task.target.y} (${formatFarmDistance(task.target.distance)})${source}.`);
-                } else {
-                    setRallyFarmStatus(run, describeRallyFarmSend(farmData, selection, 'ataque confirmado'));
-                }
+                setRallyFarmStatus(run, describeFarmSend(farmData, selection, 'ataque confirmado', assistant));
                 nextDelay = randomizedAttackDelay();
             } else if (outcome.noTroops) {
                 const exhausted = shouldLeaveVillageAfterNoTroops(task.model);
@@ -2335,13 +2328,16 @@
                 setRallyFarmStatus(run, outcome.message || 'Formulário de ataque indisponível.');
                 notify('error', outcome.message);
                 leaveVillage = true;
-            } else if (!outcome.cancelled && !outcome.captcha) {
-                if (!useAssistant) {
-                    state.rallyLastRejection = outcome.message || 'O jogo recusou o ataque.';
-                    setRallyFarmStatus(run, `${task.target.x}|${task.target.y} · ${state.rallyLastRejection}`);
-                }
-                state.skippedTargets.add(task.target.key);
-                console.warn(`[${APP.shortName}] Alvo ${task.target.key} ignorado.`, outcome.message);
+            } else if (!outcome.cancelled && !outcome.captcha && !outcome.uncertain) {
+                const current = readRunState();
+                if (!isSameFarmRound(current, run)) return;
+                const key = farmTargetIdentity(task.target);
+                const refusals = current.round.refusedModels[key] ??= {};
+                const message = String(outcome.message || '').trim().slice(0, 160) || 'O jogo recusou o ataque.';
+                refusals[task.model] = message;
+                current.round.farmStatus = `Modelo ${task.model.toUpperCase()} · ${formatFarmTarget(task.target)} · ${message}`;
+                writeRunState(current);
+                console.warn(`[${APP.shortName}] Envio do modelo ${task.model.toUpperCase()} recusado para ${key}.`, message);
             }
         } catch (error) {
             if (generation !== state.farmGeneration || !automationCanRun()) return;
@@ -3298,7 +3294,6 @@
             currentRun.round.exhaustedModels = [];
             resetRoundTargetCapacity(currentRun);
             currentRun.round.assistantPage = '';
-            state.skippedTargets.clear();
             startFarmPage(currentRun);
         } finally {
             state.villagePreparing = false;
@@ -3308,10 +3303,7 @@
     function startFarmPage(run) {
         run.round.assistantPage = '';
         const newVillage = run.round.phase === 'changing_village';
-        if (newVillage) {
-            run.round.farmStatus = '';
-            state.rallyLastRejection = '';
-        }
+        if (newVillage) run.round.farmStatus = '';
         run.round.phase = newVillage && state.settings.wallBreaker?.enabled ? 'breaking_walls' : 'farming';
         run.round.farmCompleted = false;
         run.round.pauseUntil = 0;
@@ -3469,14 +3461,13 @@
         run.round.exhaustedModels = [];
         run.round.assistantPage = '';
         run.round.farmStatus = '';
-        state.rallyLastRejection = '';
         setSpyStatus(state.settings?.spy?.enabled ? 'Pronto' : 'Inativo');
-        state.skippedTargets.clear();
     }
 
     function resetRoundTargetCapacity(runValue) {
         const run = runValue || ensureRunState();
         run.round.targets = {};
+        run.round.refusedModels = {};
         return run;
     }
 
@@ -3526,12 +3517,15 @@
         const { targets, scanned, limited, unresolvedIds } = await loadRoundReportTargets(farmTargetCacheKey(run), villages);
         const matched = matchMapFarmReports(villages, targets);
         const matchedById = new Map(matched.map(target => [target.id, target]));
-        const unavailableIds = new Set(unresolvedIds);
-        const nearestWithoutReport = villages.find(village => village.distance > 0 && !matchedById.has(village.id));
+        const unavailableIds = new Set(unresolvedIds.map(String));
+        const nearestUnreadableReport = villages.find(village => (
+            village.distance > 0 && village.distance <= getEffectiveFarmRadius() && unavailableIds.has(String(village.id))
+        ));
         const farmTargets = villages.flatMap(village => {
             const reported = matchedById.get(village.id);
             if (reported) return [reported];
-            if (limited || unavailableIds.has(village.id) || village.distance <= 0) return [];
+            // Uma leitura parcial só bloqueia a aldeia quando foi identificado um relatório seu que ficou por ler.
+            if (unavailableIds.has(String(village.id)) || village.distance <= 0) return [];
             return [{
                 ...village,
                 key: `coord:${village.x}|${village.y}`,
@@ -3540,7 +3534,7 @@
             }];
         });
         const fallbackTargets = farmTargets.filter(target => target.withoutReport);
-        return { villages, targets: matched, farmTargets, fallbackTargets, scanned, limited, unresolvedIds, nearestWithoutReport };
+        return { villages, targets: matched, farmTargets, fallbackTargets, scanned, limited, unresolvedIds, nearestUnreadableReport };
     }
 
     function matchMapFarmReports(villages, reports) {
@@ -3596,23 +3590,20 @@
             const { distance } = target;
             if (!target.barbarian || !Number.isFinite(distance) || distance <= 0) continue;
             if (distance > getEffectiveFarmRadius()) {
-                nearestSkipped ??= { target, distance, reason: 'fora do raio global' };
+                nearestSkipped ??= { target, reason: 'fora do raio global' };
                 break;
             }
             if (wallJobs && wallBreakerReservesTarget(target, wallJobs)) {
-                nearestSkipped ??= { target, distance, reason: 'reservada para Partir Muralhas' };
+                nearestSkipped ??= { target, reason: 'reservada para Partir Muralhas' };
                 continue;
             }
-            if (run.round.targets[target.key] || run.round.targets[`village:${target.id}`]) {
+            if (farmTargetWasSent(run, target)) {
                 sent += 1;
                 continue;
             }
-            if (state.skippedTargets.has(target.key)) {
-                rejected.refused += 1;
-                nearestSkipped ??= { target, distance, reason: 'recusada pelo jogo' };
-                continue;
-            }
             let reason = 'filters';
+            let limitReason = '';
+            let refusal = '';
             const filterReasons = [];
             let targetActiveCount;
             const matchingOrder = modelsByLoot[target.lootType] || models;
@@ -3622,12 +3613,18 @@
                     filterReasons.push(`modelo ${model.toUpperCase()}, ${blockedByFilter}`);
                     continue;
                 }
+                const message = getFarmModelRefusal(run, target, model);
+                if (message) {
+                    refusal ||= `modelo ${model.toUpperCase()} recusado, ${message}`;
+                    continue;
+                }
                 if (run.round.exhaustedModels.includes(model)) {
                     if (reason === 'filters') reason = 'exhausted';
                     continue;
                 }
                 if (!modelHasCapacity(model, config, activeCounts)) {
                     if (reason !== 'unknownCommands') reason = 'limits';
+                    limitReason ||= `modelo ${model.toUpperCase()} no máximo de ataques`;
                     continue;
                 }
                 if (config.sameVillage.enabled) {
@@ -3638,20 +3635,22 @@
                     }
                     if (targetActiveCount >= getSameVillageLimit(config)) {
                         if (reason !== 'unknownCommands') reason = 'limits';
+                        limitReason = `limite por alvo atingido (${targetActiveCount}/${getSameVillageLimit(config)})`;
                         continue;
                     }
                 }
                 return { task: { model, target, distance, units: config.units }, rejected, sent, nearestSkipped };
             }
+            if (reason === 'filters' && refusal) reason = 'refused';
             rejected[reason] += 1;
             nearestSkipped ??= {
                 target,
-                distance,
                 reason: {
                     filters: filterReasons.join(' / ') || 'sem modelo ativo com tropas configuradas',
-                    limits: 'limite de ataques atingido',
+                    limits: limitReason,
                     unknownCommands: 'contagem de ataques indisponível',
                     exhausted: 'tropas insuficientes para o modelo',
+                    refused: refusal,
                 }[reason],
             };
         }
@@ -3696,52 +3695,46 @@
         return first.distance - second.distance || Number(first.id) - Number(second.id) || 0;
     }
 
-    function describeRallyFarmSend(data, { task, nearestSkipped }, action) {
+    function describeFarmSend(data, { task, nearestSkipped }, action, assistant = false) {
         const { target, model, distance } = task;
-        const text = `Modelo ${model.toUpperCase()} · ${action} para ${target.x}|${target.y} (${formatFarmDistance(distance)})`;
-        if (target.withoutReport) return `${text} · mapa, sem relatório.`;
-        const withoutReport = data.nearestWithoutReport;
-        if (withoutReport && withoutReport.distance < distance &&
-            (!nearestSkipped || withoutReport.distance < nearestSkipped.distance)) {
-            return `${text} · ${withoutReport.x}|${withoutReport.y} ${describeMissingMapReport(data, withoutReport)}.`;
-        }
-        if (nearestSkipped && nearestSkipped.distance < distance) {
-            const { target: skipped, reason } = nearestSkipped;
-            return `${text} · ${skipped.x}|${skipped.y} ignorada (${reason}).`;
-        }
-        return `${text}.`;
+        const text = `Modelo ${model.toUpperCase()} · ${action} para ${formatFarmTarget(target)} (${formatFarmDistance(distance)})`;
+        const source = target.withoutReport ? ' · mapa, sem relatório identificado' : '';
+        const skipped = getNearestFarmSkip(assistant ? null : data, nearestSkipped);
+        const note = skipped && compareFarmDistance(skipped.target, target) < 0 ? ` · ${describeFarmSkip(skipped)}` : '';
+        return `${text}${source}${note}.`;
     }
 
     function formatFarmDistance(distance) {
         return `${distance.toLocaleString('pt-PT', { maximumFractionDigits: 2 })} campos`;
     }
 
-    function describeMissingMapReport(data, village) {
-        if (data.unresolvedIds.some(id => String(id) === String(village.id))) return 'com relatório indisponível';
-        return data.limited ? 'sem relatório no intervalo consultado' : 'sem relatório recente identificado';
+    function getNearestFarmSkip(data, skipped) {
+        const target = data?.nearestUnreadableReport;
+        if (target && (!skipped || compareFarmDistance(target, skipped.target) < 0)) {
+            return { target, reason: 'relatório indisponível' };
+        }
+        return skipped;
+    }
+
+    function describeFarmSkip({ target, reason }) {
+        return `${formatFarmTarget(target)} ignorada (${reason})`;
+    }
+
+    function formatFarmTarget(target) {
+        return Number.isInteger(target.x) ? `${target.x}|${target.y}` : `aldeia ${target.id}`;
     }
 
     function describeRallyFarmStop(data, { rejected, sent, nearestSkipped }) {
         const parts = [`${data.targets.length} bárbaras com relatório`, `${sent} envios`];
-        if (nearestSkipped) {
-            const { target, reason } = nearestSkipped;
-            parts.push(`Aldeia ignorada mais próxima: ${target.x}|${target.y} (${reason})`);
-        }
-        if (data.nearestWithoutReport && (data.limited || data.unresolvedIds.includes(data.nearestWithoutReport.id))) {
-            const village = data.nearestWithoutReport;
-            parts.push(`${village.x}|${village.y} ${describeMissingMapReport(data, village)}`);
-        }
+        const skipped = getNearestFarmSkip(data, nearestSkipped);
+        if (skipped) parts.push(describeFarmSkip(skipped));
         if (rejected.filters) parts.push(`${rejected.filters} excluídas pelos filtros`);
         if (rejected.limits) parts.push(`${rejected.limits} no limite de ataques`);
         if (rejected.unknownCommands) parts.push(`${rejected.unknownCommands} sem contagem de ataques verificável`);
         if (rejected.exhausted) parts.push(`${rejected.exhausted} sem tropas para o modelo`);
         if (rejected.refused) parts.push(`${rejected.refused} recusadas pelo jogo`);
-        if (data.scanned) {
-            parts.push(data.limited
-                ? `limite de leitura atingido (${data.scanned} relatórios nesta ronda)`
-                : `${data.scanned} relatórios analisados`);
-        }
-        if (state.rallyLastRejection) parts.push(state.rallyLastRejection);
+        if (data.limited) parts.push(`leitura parcial (${data.scanned} relatórios nesta ronda)`);
+        else if (data.scanned) parts.push(`${data.scanned} relatórios analisados`);
         return parts.join(' · ');
     }
 
@@ -3828,25 +3821,26 @@
     }
 
     function mergeAssistantMapTargets(targets, fallbackTargets) {
-        const listed = new Set(targets.map(target => target.key));
-        const listedIds = new Set(targets.map(target => String(target.id)));
-        return [...targets, ...fallbackTargets.filter(target => (
-            !listed.has(target.key) && !listedIds.has(String(target.id))
-        ))];
+        const reported = targets.filter(assistantTargetHasReport);
+        const reportKeys = new Set(reported.flatMap(target => [farmTargetIdentity(target), target.key]));
+        const fallback = fallbackTargets.filter(target => (
+            !reportKeys.has(farmTargetIdentity(target)) && !reportKeys.has(target.key)
+        ));
+        const fallbackKeys = new Set(fallback.flatMap(target => [farmTargetIdentity(target), target.key]));
+        return [
+            ...targets.filter(target => assistantTargetHasReport(target) ||
+                (!fallbackKeys.has(farmTargetIdentity(target)) && !fallbackKeys.has(target.key))),
+            ...fallback,
+        ];
     }
 
-    function describeAssistantFarmStop(data) {
-        if (!data?.fallbackTargets.length) return 'Sem mais alvos elegíveis.';
-        const models = Object.entries(state.settings.models).filter(([model, config]) => (
-            config.enabled && ['a', 'b'].includes(model)
-        ));
-        if (!models.some(([model]) => Object.values(readAssistantFallbackUnits(model)).some(amount => amount > 0))) {
-            return 'Mapa · define as tropas de um modelo A ou B ativo.';
-        }
-        if (models.every(([, config]) => config.wall.enabled && config.wall.max < 20)) {
-            return 'Mapa · os modelos A/B ativos exigem um nível de muralha conhecido.';
-        }
-        return 'Sem mais alvos elegíveis na lista ou no mapa.';
+    function assistantTargetHasReport(target) {
+        return Boolean(target.reportId || target.color || target.lootType);
+    }
+
+    function describeAssistantFarmStop(data, { nearestSkipped }) {
+        const status = data?.fallbackTargets.length ? 'Sem mais alvos elegíveis na lista ou no mapa' : 'Sem mais alvos elegíveis';
+        return nearestSkipped ? `${status} · ${describeFarmSkip(nearestSkipped)}.` : `${status}.`;
     }
 
     function findNextAssistantTask(targets, run) {
@@ -3854,50 +3848,93 @@
         const activeCounts = getActiveAttackCounts();
         const wallJobs = state.settings.wallBreaker?.enabled ? readWallJobs() : null;
         const fallbackUnits = new Map();
+        let nearestSkipped = null;
         for (const target of [...targets].sort(compareFarmDistance)) {
             if (!Number.isFinite(target.distance) || target.distance <= 0 ||
-                assistantTargetWasProcessed(run, target) || target.id === sourceId) continue;
-            if (wallJobs && wallBreakerReservesTarget(target, wallJobs)) continue;
+                farmTargetWasSent(run, target) || String(target.id) === sourceId) continue;
+            if (target.distance > getEffectiveFarmRadius()) {
+                nearestSkipped ??= { target, reason: 'fora do raio global' };
+                break;
+            }
+            if (wallJobs && wallBreakerReservesTarget(target, wallJobs)) {
+                nearestSkipped ??= { target, reason: 'reservada para Partir Muralhas' };
+                continue;
+            }
+            const reasons = [];
             for (const [model, config] of Object.entries(state.settings.models)) {
+                if (!config.enabled || (target.withoutReport && !['a', 'b'].includes(model))) continue;
+                const reason = getAssistantFarmBlockReason(model, config, target, run, activeCounts);
+                if (reason) {
+                    reasons.push(reason);
+                    continue;
+                }
                 if (target.withoutReport) {
-                    if (!['a', 'b'].includes(model) || !config.enabled || run.round.exhaustedModels.includes(model) ||
-                        getRallyFarmFilterReason(config, target, target.distance) || !modelHasCapacity(model, config, activeCounts) ||
-                        (config.sameVillage.enabled && countAttacksForTarget(target) >= getSameVillageLimit(config))) continue;
                     if (!fallbackUnits.has(model)) fallbackUnits.set(model, readAssistantFallbackUnits(model));
                     const units = fallbackUnits.get(model);
-                    if (Object.values(units).some(amount => amount > 0)) return { target, model, units, distance: target.distance };
-                    continue;
-                }
-                if (!assistantModelCanSend(model, config, target, run, activeCounts)) continue;
-                if (target.pageUrl) {
-                    if (target.availableModels.includes(model)) {
-                        return { pageKey: target.pageKey, pageUrl: target.pageUrl, distance: target.distance };
+                    if (Object.values(units).some(amount => amount > 0)) {
+                        return { task: { target, model, units, distance: target.distance }, nearestSkipped };
                     }
-                    continue;
+                    reasons.push(`modelo ${model.toUpperCase()} sem tropas configuradas`);
+                } else if (target.pageUrl) {
+                    if (target.availableModels.includes(model)) {
+                        const task = { pageKey: target.pageKey, pageUrl: target.pageUrl, distance: target.distance };
+                        return { task, nearestSkipped };
+                    }
+                    reasons.push(`botão ${model.toUpperCase()} indisponível no Assistente`);
+                } else {
+                    const task = getAssistantFarmTask(target, model);
+                    if (task) return { task, nearestSkipped };
+                    reasons.push(`botão ${model.toUpperCase()} indisponível no Assistente`);
                 }
-                const task = getAssistantFarmTask(target, model);
-                if (task) return task;
             }
+            nearestSkipped ??= { target, reason: reasons.join(' / ') || 'sem modelo ativo para esta aldeia' };
         }
-        return null;
+        return { task: null, nearestSkipped };
     }
 
-    function assistantTargetWasProcessed(run, target) {
-        return Boolean(run.round.targets[target.key] ||
-            (target.id && run.round.targets[`village:${target.id}`]) ||
-            state.skippedTargets.has(target.key));
+    function farmTargetIdentity(target) {
+        return target.id ? `village:${target.id}` : target.key;
     }
 
-    function assistantModelCanSend(model, config, target, run, activeCounts) {
-        return config.enabled && !run.round.exhaustedModels.includes(model) &&
-            target.distance <= getEffectiveFarmRadius(config.distance.enabled ? config.distance.max : Infinity) &&
-            (target.color ? Boolean(config.reports[target.color]) :
-                Boolean(target.pageUrl && Object.values(config.reports).some(Boolean))) &&
-            (!config.wall.enabled || (Number.isFinite(target.wall) && target.wall <= config.wall.max)) &&
-            matchesFarmLoot(config.loot, target, true) &&
-            modelHasCapacity(model, config, activeCounts) &&
-            (!config.sameVillage.enabled ||
-                Math.max(target.activeCount, countAttacksForTarget(target)) < getSameVillageLimit(config));
+    function farmTargetWasSent(run, target) {
+        return Boolean(run.round.targets[target.key] || run.round.targets[farmTargetIdentity(target)]);
+    }
+
+    function getFarmModelRefusal(run, target, model) {
+        return run.round.refusedModels[farmTargetIdentity(target)]?.[model] ||
+            run.round.refusedModels[target.key]?.[model];
+    }
+
+    function getAssistantFarmBlockReason(model, config, target, run, activeCounts) {
+        if (!config.enabled) return `modelo ${model.toUpperCase()} inativo`;
+        const prefix = `modelo ${model.toUpperCase()}, `;
+        const refusal = getFarmModelRefusal(run, target, model);
+        if (refusal) return `${prefix}${refusal}`;
+        if (run.round.exhaustedModels.includes(model)) return `${prefix}tropas insuficientes`;
+        if (target.withoutReport) {
+            const reason = getRallyFarmFilterReason(config, target, target.distance);
+            if (reason) return `${prefix}${reason}`;
+        } else {
+            if (target.distance > getEffectiveFarmRadius(config.distance.enabled ? config.distance.max : Infinity)) {
+                return `${prefix}fora da distância configurada`;
+            }
+            if (!target.color && !(target.pageUrl && Object.values(config.reports).some(Boolean))) {
+                return `${prefix}cor do relatório desconhecida`;
+            }
+            if (target.color && !config.reports[target.color]) return `${prefix}cor do relatório desativada`;
+            if (config.wall.enabled && (!Number.isFinite(target.wall) || target.wall > config.wall.max)) {
+                return `${prefix}${Number.isFinite(target.wall) ? 'muralha acima do máximo' : 'nível da muralha desconhecido'}`;
+            }
+            if (!matchesFarmLoot(config.loot, target, true)) return `${prefix}tipo de saque desativado`;
+        }
+        if (!modelHasCapacity(model, config, activeCounts)) return `${prefix}máximo de ataques atingido`;
+        if (config.sameVillage.enabled) {
+            const count = countAttacksForTarget(target);
+            const limit = getSameVillageLimit(config);
+            if (!Number.isFinite(count)) return 'contagem de ataques indisponível';
+            if (count >= limit) return `limite por alvo atingido (${count}/${limit})`;
+        }
+        return '';
     }
 
     async function sendAssistantTask(task, run) {
@@ -3911,15 +3948,14 @@
                 sourceId === getVillageId() && isAssistantFarmPage() &&
                 isSameFarmRound(current, run) &&
                 currentColor === target.color &&
-                !assistantTargetWasProcessed(current, target) &&
+                !farmTargetWasSent(current, target) &&
                 isWithinFarmRadius(target, getEffectiveFarmRadius()) &&
                 !wallBreakerBlocksFarmSend({ ...target, color: currentColor, reportId: readAssistantRowReportId(target.row) }) &&
-                assistantModelCanSend(model, state.settings.models[model], {
+                !getAssistantFarmBlockReason(model, state.settings.models[model], {
                     ...target,
                     color: currentColor,
                     lootType: readAssistantLootType(target.row),
                     wall: readAssistantWall(target.row),
-                    activeCount: readAssistantRowAttacks(target.row),
                 }, current);
         };
         const unitSpeed = await loadWorldUnitSpeed();
@@ -4746,7 +4782,6 @@
                 lootType: readAssistantLootType(row),
                 wall: readAssistantWall(row),
                 distance,
-                activeCount: readAssistantRowAttacks(row),
                 availableModels: ['a', 'b', 'c'].filter(model => Boolean(getAssistantModelButton(row, model))),
             }];
         });
@@ -5424,10 +5459,10 @@
             const currentRun = readRunState();
             const currentConfig = state.settings.models[model];
             if (!isSameFarmRound(currentRun, run) || !currentConfig.enabled ||
-                currentRun.round.exhaustedModels.includes(model)) return false;
+                currentRun.round.exhaustedModels.includes(model) || getFarmModelRefusal(currentRun, target, model)) return false;
             const currentUnits = assistantFallback ? readAssistantFallbackUnits(model) : currentConfig.units;
             return (assistantFallback || farmModelIsConfigured(currentConfig)) &&
-                !assistantTargetWasProcessed(currentRun, target) &&
+                !farmTargetWasSent(currentRun, target) &&
                 !wallBreakerBlocksFarmSend(target) &&
                 !getRallyFarmFilterReason(currentConfig, target, distance) &&
                 Object.keys(units).every(unit => units[unit] === currentUnits[unit]) &&
@@ -5608,6 +5643,7 @@
                 pauseUntil: 0,
                 farmCompleted: false,
                 targets: {},
+                refusedModels: {},
                 spy: { sent: 0, attempted: {} },
                 groupId: '',
                 groupName: '',
@@ -5620,7 +5656,6 @@
         };
         localStorage.setItem(keys.run, JSON.stringify(run));
         state.farmSent = 0;
-        state.skippedTargets.clear();
         renderModelCounts();
         return run;
     }
@@ -6188,6 +6223,7 @@
             pauseUntil: Math.max(0, Number(source.pauseUntil) || 0),
             farmCompleted: source.farmCompleted === true,
             targets: normalizeRoundTargets(source.targets),
+            refusedModels: normalizeRoundRefusedModels(source.refusedModels),
             spy: normalizeRoundSpy(source.spy),
             groupId: /^-?\d+$/.test(String(source.groupId || '')) ? String(source.groupId) : '',
             groupName: String(source.groupName || '').slice(0, 120),
@@ -6242,6 +6278,17 @@
                 withoutReport: progress.withoutReport === true,
             };
         });
+        return targets;
+    }
+
+    function normalizeRoundRefusedModels(value) {
+        const targets = {};
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return targets;
+        for (const [key, refusals] of Object.entries(value)) {
+            if (!/^(?:village:\d+|coord:\d{1,3}[|]\d{1,3})$/.test(key) || !refusals || typeof refusals !== 'object') continue;
+            const models = ['a', 'b', 'c'].filter(model => typeof refusals[model] === 'string' && refusals[model].trim());
+            if (models.length) targets[key] = Object.fromEntries(models.map(model => [model, refusals[model].trim().slice(0, 160)]));
+        }
         return targets;
     }
 
