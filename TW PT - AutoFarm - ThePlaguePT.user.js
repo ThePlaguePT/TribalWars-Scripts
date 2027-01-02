@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW PT - AutoFarm - ThePlaguePT
 // @namespace    theplaguept.tw.autofarm
-// @version      1.7.11
+// @version      1.7.12
 // @description  AutoFarm pelo Assistente de Saque ou pela Praça de Reuniões, cruzando mapa e relatórios.
 // @author       ThePlaguePT
 // @icon         https://i.imgur.com/JXzrSKy.jpeg
@@ -27,7 +27,7 @@
     const APP = Object.freeze({
         name: 'TW PT - AutoFarm - ThePlaguePT',
         shortName: 'TW PT - AutoFarm',
-        version: '1.7.11',
+        version: '1.7.12',
         id: 'twPtAutoFarm',
         buttonId: 'auto-farm-a-toggle',
         toolbarId: 'tp-theplaguept-script-bar',
@@ -1062,7 +1062,7 @@
                         <input type="number" min="1" max="10000" step="1" data-setting="${base}.maxAttacks.max" aria-label="Máximo de ataques simultaneamente em curso do Modelo ${letter}">
                     </div>
                     <div class="af-filter-row" data-filter="sameVillage">
-                        <span class="af-filter-label" title="Conta os ataques de ida e de regresso. Quando um alvo está no limite, a ronda continua até um campo além desse alvo. Envia no máximo um ataque por alvo em cada ronda."><span aria-hidden="true">↻</span>Ataques/alvo</span>
+                        <span class="af-filter-label" title="Conta os ataques de ida e de regresso. A ronda passa à próxima aldeia quando este alvo atinge o limite. Envia no máximo um ataque por alvo em cada ronda."><span aria-hidden="true">↻</span>Ataques/alvo</span>
                         <input type="checkbox" data-setting="${base}.sameVillage.enabled" aria-label="Limitar ataques de ida e de regresso para a mesma aldeia no Modelo ${letter}">
                         <input type="number" min="1" max="50" step="1" data-setting="${base}.sameVillage.max" aria-label="Máximo de ataques de ida e de regresso para a mesma aldeia no Modelo ${letter}">
                     </div>
@@ -3539,13 +3539,11 @@
         };
         let sent = 0;
         let nearestSkipped = null;
-        let nearestOccupied = null;
         const wallJobs = state.settings.wallBreaker?.enabled ? readWallJobs() : null;
 
         for (const target of targets) {
             const { distance } = target;
             if (!target.barbarian || !Number.isFinite(distance) || distance <= 0) continue;
-            if (isBeyondOccupiedFarmRange(target, nearestOccupied)) break;
             if (distance > getEffectiveFarmRadius()) {
                 nearestSkipped ??= { target, reason: 'fora do raio global' };
                 break;
@@ -3561,7 +3559,6 @@
             let reason = 'filters';
             let limitReason = '';
             let refusal = '';
-            let occupied = null;
             const filterReasons = [];
             let targetActiveCount;
             const matchingOrder = modelsByLoot[target.lootType] || models;
@@ -3587,21 +3584,19 @@
                 }
                 if (config.sameVillage.enabled) {
                     targetActiveCount ??= countAttacksForTarget(target);
-                    const commandBlock = getFarmTargetCommandBlock(config, targetActiveCount);
-                    if (commandBlock) {
-                        if (commandBlock.occupied) {
-                            occupied ??= { target, reason: commandBlock.reason };
-                            if (reason !== 'unknownCommands') reason = 'limits';
-                            limitReason = commandBlock.reason;
-                        } else {
-                            reason = 'unknownCommands';
-                        }
+                    if (!Number.isFinite(targetActiveCount)) {
+                        reason = 'unknownCommands';
+                        continue;
+                    }
+                    const commandReason = getFarmTargetCommandBlockReason(config, targetActiveCount);
+                    if (commandReason) {
+                        if (reason !== 'unknownCommands') reason = 'limits';
+                        limitReason = commandReason;
                         continue;
                     }
                 }
-                return { task: { model, target, distance, units: config.units }, rejected, sent, nearestSkipped, nearestOccupied };
+                return { task: { model, target, distance, units: config.units }, rejected, sent, nearestSkipped };
             }
-            nearestOccupied ??= occupied;
             if (reason === 'filters' && refusal) reason = 'refused';
             rejected[reason] += 1;
             nearestSkipped ??= {
@@ -3615,7 +3610,7 @@
                 }[reason],
             };
         }
-        return { task: null, rejected, sent, nearestSkipped, nearestOccupied };
+        return { task: null, rejected, sent, nearestSkipped };
     }
 
     function orderRallyFarmModelsForLoot(models, lootType) {
@@ -3656,21 +3651,12 @@
         return first.distance - second.distance || Number(first.id) - Number(second.id) || 0;
     }
 
-    function isBeyondOccupiedFarmRange(target, nearestOccupied) {
-        return nearestOccupied && target.distance > getOccupiedFarmRange(nearestOccupied.target);
-    }
-
-    function getOccupiedFarmRange(target) {
-        return target.distance + 1;
-    }
-
-    function describeFarmSend(data, { task, nearestSkipped, nearestOccupied }, action, assistant = false) {
+    function describeFarmSend(data, { task, nearestSkipped }, action, assistant = false) {
         const { target, model, distance } = task;
         const text = `Modelo ${model.toUpperCase()} · ${action} para ${formatFarmTarget(target)} (${formatFarmDistance(distance)})`;
         const source = target.withoutReport ? ' · mapa, sem relatório identificado' : '';
         const skipped = getNearestFarmSkip(assistant ? null : data, nearestSkipped);
-        const note = nearestOccupied ? ` · ${describeOccupiedFarmRange(nearestOccupied)}`
-            : skipped && compareFarmDistance(skipped.target, target) < 0 ? ` · ${describeFarmSkip(skipped)}` : '';
+        const note = skipped && compareFarmDistance(skipped.target, target) < 0 ? ` · ${describeFarmSkip(skipped)}` : '';
         return `${text}${source}${note}.`;
     }
 
@@ -3690,16 +3676,11 @@
         return `${formatFarmTarget(target)} ignorada (${reason})`;
     }
 
-    function describeOccupiedFarmRange({ target, reason }) {
-        return `${formatFarmTarget(target)} · ${reason} · alvos além de ${formatFarmDistance(getOccupiedFarmRange(target))} adiados`;
-    }
-
     function formatFarmTarget(target) {
         return Number.isInteger(target.x) ? `${target.x}|${target.y}` : `aldeia ${target.id}`;
     }
 
-    function describeRallyFarmStop(data, { rejected, sent, nearestSkipped, nearestOccupied }) {
-        if (nearestOccupied) return `${describeOccupiedFarmRange(nearestOccupied)} · nova avaliação na próxima ronda.`;
+    function describeRallyFarmStop(data, { rejected, sent, nearestSkipped }) {
         const parts = [`${data.targets.length} bárbaras com relatório`, `${sent} envios`];
         const skipped = getNearestFarmSkip(data, nearestSkipped);
         if (skipped) parts.push(describeFarmSkip(skipped));
@@ -3813,8 +3794,7 @@
         return Boolean(target.reportId || target.color || target.lootType);
     }
 
-    function describeAssistantFarmStop(data, { nearestSkipped, nearestOccupied }) {
-        if (nearestOccupied) return `${describeOccupiedFarmRange(nearestOccupied)} · nova avaliação na próxima ronda.`;
+    function describeAssistantFarmStop(data, { nearestSkipped }) {
         const status = data?.fallbackTargets.length ? 'Sem mais alvos elegíveis na lista ou no mapa' : 'Sem mais alvos elegíveis';
         return nearestSkipped ? `${status} · ${describeFarmSkip(nearestSkipped)}.` : `${status}.`;
     }
@@ -3825,11 +3805,9 @@
         const wallJobs = state.settings.wallBreaker?.enabled ? readWallJobs() : null;
         const fallbackUnits = new Map();
         let nearestSkipped = null;
-        let nearestOccupied = null;
         for (const target of [...targets].sort(compareFarmDistance)) {
             if (!Number.isFinite(target.distance) || target.distance <= 0 ||
                 farmTargetWasSent(run, target) || String(target.id) === sourceId) continue;
-            if (isBeyondOccupiedFarmRange(target, nearestOccupied)) break;
             if (target.distance > getEffectiveFarmRadius()) {
                 nearestSkipped ??= { target, reason: 'fora do raio global' };
                 break;
@@ -3839,7 +3817,6 @@
                 continue;
             }
             const reasons = [];
-            let occupied = null;
             for (const [model, config] of Object.entries(state.settings.models)) {
                 if (!config.enabled || (target.withoutReport && !['a', 'b'].includes(model))) continue;
                 const reason = getAssistantFarmBlockReason(model, config, target, run, activeCounts);
@@ -3856,30 +3833,28 @@
                         continue;
                     }
                 }
-                const commandBlock = getFarmTargetCommandBlock(config, config.sameVillage.enabled ? countAttacksForTarget(target) : 0);
-                if (commandBlock) {
-                    if (commandBlock.occupied) occupied ??= { target, reason: commandBlock.reason };
-                    reasons.push(commandBlock.reason);
+                const commandReason = getFarmTargetCommandBlockReason(config, config.sameVillage.enabled ? countAttacksForTarget(target) : 0);
+                if (commandReason) {
+                    reasons.push(commandReason);
                     continue;
                 }
                 if (target.withoutReport) {
-                    return { task: { target, model, units, distance: target.distance }, nearestSkipped, nearestOccupied };
+                    return { task: { target, model, units, distance: target.distance }, nearestSkipped };
                 } else if (target.pageUrl) {
                     if (target.availableModels.includes(model)) {
                         const task = { pageKey: target.pageKey, pageUrl: target.pageUrl, distance: target.distance };
-                        return { task, nearestSkipped, nearestOccupied };
+                        return { task, nearestSkipped };
                     }
                     reasons.push(`botão ${model.toUpperCase()} indisponível no Assistente`);
                 } else {
                     const task = getAssistantFarmTask(target, model);
-                    if (task) return { task, nearestSkipped, nearestOccupied };
+                    if (task) return { task, nearestSkipped };
                     reasons.push(`botão ${model.toUpperCase()} indisponível no Assistente`);
                 }
             }
-            nearestOccupied ??= occupied;
             nearestSkipped ??= { target, reason: reasons.join(' / ') || 'sem modelo ativo para esta aldeia' };
         }
-        return { task: null, nearestSkipped, nearestOccupied };
+        return { task: null, nearestSkipped };
     }
 
     function farmTargetIdentity(target) {
@@ -3921,11 +3896,11 @@
         return '';
     }
 
-    function getFarmTargetCommandBlock(config, count) {
-        if (!config.sameVillage.enabled) return null;
+    function getFarmTargetCommandBlockReason(config, count) {
+        if (!config.sameVillage.enabled) return '';
         const limit = getSameVillageLimit(config);
-        if (!Number.isFinite(count)) return { occupied: false, reason: 'contagem de ataques indisponível' };
-        return count >= limit ? { occupied: true, reason: `limite por alvo atingido (${count}/${limit})` } : null;
+        if (!Number.isFinite(count)) return 'contagem de ataques indisponível';
+        return count >= limit ? `limite por alvo atingido (${count}/${limit})` : '';
     }
 
     async function sendAssistantTask(task, run) {
@@ -3943,7 +3918,7 @@
                 isWithinFarmRadius(target, getEffectiveFarmRadius()) &&
                 !wallBreakerBlocksFarmSend({ ...target, color: currentColor, reportId: readAssistantRowReportId(target.row) }) &&
                 (!state.settings.models[model].sameVillage.enabled ||
-                    !getFarmTargetCommandBlock(state.settings.models[model], countAttacksForTarget(target))) &&
+                    !getFarmTargetCommandBlockReason(state.settings.models[model], countAttacksForTarget(target))) &&
                 !getAssistantFarmBlockReason(model, state.settings.models[model], {
                     ...target,
                     color: currentColor,
