@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TW PT - AutoFarm - ThePlaguePT
 // @namespace    theplaguept.tw.autofarm
-// @version      1.7.9
+// @version      1.7.10
 // @description  AutoFarm pelo Assistente de Saque ou pela Praça de Reuniões, cruzando mapa e relatórios.
 // @author       ThePlaguePT
 // @icon         https://i.imgur.com/JXzrSKy.jpeg
@@ -27,7 +27,7 @@
     const APP = Object.freeze({
         name: 'TW PT - AutoFarm - ThePlaguePT',
         shortName: 'TW PT - AutoFarm',
-        version: '1.7.9',
+        version: '1.7.10',
         id: 'twPtAutoFarm',
         buttonId: 'auto-farm-a-toggle',
         toolbarId: 'tp-theplaguept-script-bar',
@@ -191,7 +191,6 @@
         assistantPageIndex: null,
         navigatingWorker: false,
         workerWindow: null,
-        managerOpenedWorker: false,
         nextWorkerOpenAttemptAt: 0,
         closingWorker: false,
         monitorTimer: 0,
@@ -334,11 +333,16 @@
 
         window.addEventListener('beforeunload', destroy, { once: true });
         window.addEventListener('pagehide', destroy, { once: true });
-        window.addEventListener('pageshow', recoverBackgroundWork);
-        window.addEventListener('focus', recoverBackgroundWork);
+        window.addEventListener('pageshow', recoverVisibleWork);
+        window.addEventListener('focus', recoverVisibleWork);
         document.addEventListener('visibilitychange', () => {
-            if (!document.hidden) recoverBackgroundWork();
+            if (!document.hidden) recoverVisibleWork();
         });
+    }
+
+    function recoverVisibleWork() {
+        if (isManagedWorker()) recoverBackgroundWork();
+        else superviseWorker();
     }
 
     function startBackgroundClock() {
@@ -1604,7 +1608,11 @@
             updateUi();
             notify('success', 'Verificação resolvida. O AutoFarm pode continuar.');
 
-            if (!isEnabled() || !isManagedWorker() || state.destroyed) return;
+            if (!automationCanRun()) return;
+            if (!isManagedWorker()) {
+                superviseWorker();
+                return;
+            }
             if (!state.settingsPanel) {
                 window.location.reload();
                 return;
@@ -1612,8 +1620,7 @@
             loadGroupsIntoPanel();
             loadWorldUnitSpeed();
             if (state.ownsWorker) resumeRoundWorkflow();
-            else if (isManagedWorker()) startWorker();
-            else superviseWorker();
+            else startWorker();
         }, APP.captchaResumeMs);
     }
 
@@ -1658,16 +1665,7 @@
         state.popupBlocked = false;
         clearWorkerOpening(false);
         stopWorker();
-        if (!isManagedWorker() && state.workerWindow && !state.workerWindow.closed) {
-            try {
-                state.workerWindow.close();
-            } catch (_) {
-                // O navegador pode já ter eliminado a referência ao separador.
-            }
-            state.workerWindow = null;
-            state.managerOpenedWorker = false;
-        }
-        state.managerOpenedWorker = false;
+        if (!isManagedWorker()) closeControllerWorker();
         closeManagedWorkerWindow(100, false);
         updateUi();
         notify('success', `${APP.shortName} desligado em ${world}.`);
@@ -1699,6 +1697,7 @@
     }
 
     function openWorker(fromUserGesture) {
+        if (state.destroyed) return null;
         if (state.captchaPaused || hasCaptchaChallenge(document)) {
             pauseForCaptcha('página do jogo');
             return null;
@@ -1715,40 +1714,29 @@
             return window;
         }
 
+        if (state.workerWindow?.closed) state.workerWindow = null;
         const opening = readWorkerOpening();
-        if (isFreshWorkerOpening(opening)) {
+        if (isFreshWorkerOpening(opening) || isFreshWorker(readWorker())) {
             updateUi();
-            return state.workerWindow && !state.workerWindow.closed
-                ? state.workerWindow
-                : null;
+            return state.workerWindow;
         }
-        if (opening) clearWorkerOpening(false);
+        const enabled = isEnabled();
+        const run = enabled ? ensureRunState() : null;
+        if (run?.round.phase === 'waiting') {
+            // A ronda concluída libertou o separador. A referência do gestor pode ainda estar desatualizada.
+            closeControllerWorker();
+            if (!fromUserGesture && run.round.pauseUntil > Date.now()) {
+                updateUi();
+                return null;
+            }
+        }
+        if (!fromUserGesture && Date.now() < state.nextWorkerOpenAttemptAt) return null;
+        // Uma reserva ou um sinal recente protege mudanças de página no mesmo separador.
+        closeControllerWorker();
 
         const controllerHadFocus = typeof document.hasFocus === 'function'
             ? document.hasFocus()
             : !document.hidden;
-        const existingWorker = readWorker();
-        const freshExistingWorker = isFreshWorker(existingWorker);
-        const liveWorkerReference = state.workerWindow && !state.workerWindow.closed;
-        if (liveWorkerReference && state.managerOpenedWorker) {
-            updateUi();
-            return state.workerWindow;
-        }
-        if (
-            freshExistingWorker ||
-            (liveWorkerReference && Date.now() < state.nextWorkerOpenAttemptAt)
-        ) {
-            updateUi();
-            return liveWorkerReference ? state.workerWindow : null;
-        }
-
-        const enabled = isEnabled();
-        const run = enabled ? prepareRoundForWorkerOpen(fromUserGesture) : readRunState();
-        if (enabled && run.round.phase === 'waiting' && run.round.pauseUntil > Date.now()) {
-            updateUi();
-            return null;
-        }
-
         const url = new URL(buildFarmUrl());
         url.searchParams.set(workerUrlParameter, '1');
         url.hash = `${workerUrlParameter}=1`;
@@ -1756,6 +1744,7 @@
             updateUi();
             return null;
         }
+        if (run?.round.phase === 'waiting') prepareRoundForWorkerOpen(fromUserGesture);
         let worker = null;
         let openedByManager = false;
         if (typeof GM_openInTab === 'function') {
@@ -1793,34 +1782,24 @@
         }
 
         state.workerWindow = worker;
-        state.managerOpenedWorker = openedByManager;
-        state.nextWorkerOpenAttemptAt = Date.now() + workerOpenRetryMs;
+        state.nextWorkerOpenAttemptAt = 0;
         state.popupBlocked = false;
-        if (openedByManager && 'onclose' in worker) {
-            worker.onclose = () => {
-                if (state.workerWindow !== worker) return;
-                state.workerWindow = null;
-                state.managerOpenedWorker = false;
-                const opening = readWorkerOpening();
-                if (isFreshWorkerNavigation(opening)) {
-                    // Alguns gestores sinalizam "onclose" durante uma navegação
-                    // interna. A reserva impede que seja aberto outro separador
-                    // enquanto o mesmo worker muda para a aldeia seguinte.
-                    state.nextWorkerOpenAttemptAt = Math.max(
-                        state.nextWorkerOpenAttemptAt,
-                        Number(opening.openedAt) + APP.workerLaunchGraceMs
-                    );
-                    updateUi();
-                    return;
-                }
-                clearWorkerOpening();
-                state.nextWorkerOpenAttemptAt = readRunState()?.round.phase === 'waiting'
-                    ? 0
-                    : Date.now() + workerOpenRetryMs;
-                if (!state.destroyed) superviseWorker();
-            };
-        }
-        if (!openedByManager) {
+        if (openedByManager) {
+            try {
+                worker.onclose = () => {
+                    if (state.workerWindow !== worker) return;
+                    state.workerWindow = null;
+                    if (isFreshWorkerNavigation(readWorkerOpening())) return;
+                    clearWorkerOpening();
+                    state.nextWorkerOpenAttemptAt = readRunState()?.round.phase === 'waiting'
+                        ? 0
+                        : Date.now() + workerOpenRetryMs;
+                    superviseWorker();
+                };
+            } catch (_) {
+                // O estado partilhado também permite retomar sem o evento de fecho do gestor.
+            }
+        } else {
             try {
                 worker.blur();
                 if (controllerHadFocus) window.focus();
@@ -1863,42 +1842,18 @@
     }
 
     function superviseWorker() {
-        if (
-            isManagedWorker() ||
-            !isEnabled() ||
-            state.captchaPaused ||
-            state.destroyed
-        ) return;
+        if (!isManagedWorker() && automationCanRun()) openWorker(false);
+    }
 
-        if (state.workerWindow?.closed) {
-            state.workerWindow = null;
-            state.managerOpenedWorker = false;
-            if (readRunState()?.round.phase === 'waiting') state.nextWorkerOpenAttemptAt = 0;
+    function closeControllerWorker() {
+        const worker = state.workerWindow;
+        state.workerWindow = null;
+        if (!worker || worker.closed) return;
+        try {
+            worker.close();
+        } catch (_) {
+            // O navegador pode já ter eliminado a referência ao separador.
         }
-        const heartbeat = readWorker();
-        const opening = readWorkerOpening();
-        const liveWorkerReference = state.workerWindow && !state.workerWindow.closed;
-        if (
-            isFreshWorker(heartbeat) ||
-            (liveWorkerReference && Date.now() < state.nextWorkerOpenAttemptAt)
-        ) {
-            updateUi();
-            return;
-        }
-        if (heartbeat && !isFreshWorker(heartbeat)) localStorage.removeItem(keys.worker);
-        if (isFreshWorkerOpening(opening)) {
-            updateUi();
-            return;
-        }
-        if (opening) clearWorkerOpening(false);
-
-        const run = prepareRoundForWorkerOpen();
-        if (run.round.phase === 'waiting' && run.round.pauseUntil > Date.now()) {
-            updateUi();
-            return;
-        }
-        if (Date.now() < state.nextWorkerOpenAttemptAt) return;
-        openWorker(false);
     }
 
     function closeManagedWorkerWindow(delayMs, preserveCaptcha = true) {
@@ -1923,6 +1878,7 @@
         if (
             !isManagedWorker() ||
             !automationCanRun() ||
+            state.closingWorker ||
             state.ownsWorker ||
             state.acquiringWorker
         ) return;
@@ -1957,7 +1913,7 @@
     }
 
     function claimWorker() {
-        if (!automationCanRun()) return false;
+        if (!automationCanRun() || state.closingWorker) return false;
         const mode = getOperatingFarmMode();
         const run = ensureRunState();
         if (run.round.phase !== 'waiting' && !hasConfiguredFarmWork(mode)) {
@@ -2171,7 +2127,7 @@
             ? ` · página ${Number(assistantFarmPageKey().split(':')[1]) + 1}`
             : '';
         const status = round.farmStatus ? ` · ${round.farmStatus}` : '';
-        const summary = `${round.groupName}: aldeia ${index + 1}/${round.villages.length} · ` +
+        const summary = `Ronda ${round.number} · ${round.groupName}: aldeia ${index + 1}/${round.villages.length} · ` +
             `concluídas ${round.completedVillages.length}/${round.villages.length}${reports}${status}`;
         label.textContent = /[.!?…]$/.test(summary) ? summary : `${summary}.`;
     }
@@ -3978,7 +3934,7 @@
         let commands;
         try {
             // Uma ida que termine entre os dois pedidos ainda aparece em pelo menos uma das listas.
-            const outgoing = await loadFarmCommandOverview('attack');
+            const outgoing = await loadFarmCommandOverview('attack', homeKeys);
             const returning = await loadFarmCommandOverview('return', homeKeys);
             commands = [...outgoing, ...returning];
         } catch (error) {
@@ -4053,10 +4009,8 @@
         for (const row of table?.rows || []) {
             if (!row.querySelector('td') || !row.querySelector('.quickedit,.timer,[data-endtime],a[href*="screen=info_command"],input[name^="id_"]')) continue;
             if (isFarmSupportCommand(row)) continue;
-            const returning = type === 'return' || isFarmReturningCommand(row);
-            if (type !== 'return' && returning) continue;
-            const label = row.querySelector('.quickedit-label,[data-command-target],.command-target,.target');
-            const command = readFarmTargetCommand(row, label?.closest('td') || row, returning ? homeKeys : null);
+            if (type !== 'return' && isFarmReturningCommand(row)) continue;
+            const command = readFarmTargetCommand(row, homeKeys, type === 'return');
             if (!command.keys.size) throw new Error('Uma linha de comando não revelou a aldeia atacada.');
             commands.push(command);
         }
@@ -5968,8 +5922,7 @@
             ].join(','))) || /(?:command|attack|outgoing)/i.test(`${row.id} ${row.className}`);
             if (!looksLikeCommand) return;
             if (includesReturns) {
-                const label = row.querySelector('.quickedit-label,[data-command-target],.command-target,.target');
-                commands.push(readFarmTargetCommand(row, label?.closest('td') || row, returning ? returnHomeKeys : null));
+                commands.push(readFarmTargetCommand(row, returnHomeKeys, Boolean(returning)));
             } else {
                 commands.push({ keys: extractTravellingCommandKeys(row) });
             }
@@ -5992,12 +5945,19 @@
             /^(?:(?:regresso|retorno|return(?:ing)?)\s+(?:(?:de|do|from)\s+)?)?(?:support|apoio|apoiar|suporte)\b/.test(normalizeText(label));
     }
 
-    function readFarmTargetCommand(row, labelCell, homeKeys) {
-        const keys = extractTravellingCommandKeys(homeKeys ? row : labelCell);
-        if (homeKeys) {
+    function readFarmTargetCommand(row, homeKeys, returning) {
+        const label = row.querySelector('.quickedit-label,[data-role="target"],[data-command-target],.command-target,.target');
+        const targetCell = label?.closest('td') || label;
+        const readTargetKeys = element => {
+            const keys = extractTravellingCommandKeys(element);
             for (const key of keys) {
                 if (homeKeys.has(key)) keys.delete(key);
             }
+            return keys;
+        };
+        let keys = !returning && targetCell ? readTargetKeys(targetCell) : new Set();
+        if (!keys.size) {
+            keys = readTargetKeys(row);
         }
         const link = row.querySelector('a[href*="screen=info_command"]');
         const id = (link && getRallyLinkId(link)) || row.querySelector('input[name^="id_"]')?.name?.match(/^id_(\d+)$/)?.[1] || '';
@@ -6010,24 +5970,21 @@
         for (const match of description.matchAll(/(\d{1,3})\s*[|]\s*(\d{1,3})/g)) {
             keys.add(`coord:${Number(match[1])}|${Number(match[2])}`);
         }
-        row.querySelectorAll('[data-target-id],[data-village-id],a[href]').forEach(element => {
+        const elements = row.querySelectorAll('[data-target-id],[data-village-id],a[href]');
+        for (const element of [row, ...elements]) {
+            const href = element.getAttribute('href');
+            const url = assistantUrl(href);
+            const isVillageLink = url?.searchParams.get('screen') === 'info_village';
             const direct = String(
                 element.getAttribute('data-target-id') ||
                 element.getAttribute('data-village-id') ||
+                (isVillageLink && element.getAttribute('data-id')) ||
                 ''
             );
-            if (/^\d+$/.test(direct)) keys.add(`village:${direct}`);
-            const href = element.getAttribute('href');
-            if (!href) return;
-            try {
-                const url = new URL(href, window.location.href);
-                const target = url.searchParams.get('target') ||
-                    (url.searchParams.get('screen') === 'info_village' ? url.searchParams.get('id') : null);
-                if (/^\d+$/.test(String(target || ''))) keys.add(`village:${target}`);
-            } catch (_) {
-                // O texto e os atributos já fornecem a alternativa por coordenadas.
-            }
-        });
+            if (/^[1-9]\d*$/.test(direct)) keys.add(`village:${direct}`);
+            const target = url?.searchParams.get('target') || (isVillageLink ? url.searchParams.get('id') : null);
+            if (/^[1-9]\d*$/.test(String(target || ''))) keys.add(`village:${target}`);
+        }
         return keys;
     }
 
